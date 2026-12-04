@@ -47,23 +47,24 @@ pub fn rollbackStageOn() bool {
 }
 
 /// True when a shared verify pass can stage all 36 GdnLanes + PleLanes onto device so SharedKey replays across
-pub fn canStage(lanes: []const parts.Lane, s: *const parts.Scratch, m: parts.Model, prompt_lanes: bool) bool {
+pub fn canStage(lanes: []const parts.Lane, s: *const parts.Scratch, m: parts.Model, prompt_lanes: bool, tp1_verify: bool) bool {
     if (!stageOn() or prompt_lanes or !on() or gdn_fused.takes()) return false;
     const one_verify = @import("dflash.zig").overlapOptOn() and m.tp2 != null and lanes.len == 1 and lanes[0].keep != null;
     const min_lanes: usize = if (one_verify) 1 else 2;
-    if (lanes.len < min_lanes or lanes.len > gdn_lanes_max or m.tp2 == null or m.collective != null) return false;
+    if (lanes.len < min_lanes or lanes.len > gdn_lanes_max or m.collective != null) return false;
+    if (m.tp2 == null and (!tp1_verify or !gdn_fused.normShiftOn())) return false;
     if (s.gdn_lanes_tab == 0 or s.proj % 16 != 0) return false;
     if (m.layers.len == 0) return false;
     const h0 = m.layers[0].heads;
-    if (!h0.eql(.half) and !h0.eql(.full)) return false;
+    if (!h0.eql(.half) and !h0.eql(.full) and !(tp1_verify and h0.eql(.qwen4_moe))) return false;
     for (m.layers) |*lw| if (lw.linear and !lw.heads.eql(h0)) return false;
     const pw = h0.projWidth();
     for (lanes) |l| {
         if (l.rows == 0 or l.rows > max_staged_rows) return false;
-        if (l.seq.conv.len < wt.linear_n or l.seq.state.len < wt.linear_n) return false;
         for (m.layers, 0..) |*lw, layer| {
             if (!lw.linear) continue;
             const li = wt.linearIndex(layer);
+            if (li >= wt.linear_n or li >= l.seq.conv.len or li >= l.seq.state.len) return false;
             if (l.seq.conv[li].ptr % 16 != 0) return false;
             if (l.keep) |kp| {
                 const lk = kp.layers[layer];
@@ -81,12 +82,12 @@ pub fn stagedRowCap(lanes: []const parts.Lane) u32 {
     return if (m <= 8) 8 else if (m <= 16) 16 else @intCast(max_staged_rows);
 }
 
-/// Uploads all 36 linear layers' GdnLanes + layer 2's PleLanes into Scratch.gdn_lanes_tab when eligible.
+/// Uploads the linear layers' GdnLanes and the PleLanes into Scratch.gdn_lanes_tab when eligible.
 pub fn stageGdn(self: anytype) !void {
     self.lanes_gdn_staged = false;
     self.lanes_gdn_keep = false;
     self.lanes_gdn_row_cap = 8;
-    if (!self.lanes_attn or !canStage(self.lanes, self.s, self.m, self.prompt_lanes)) return;
+    if (!self.lanes_attn or !canStage(self.lanes, self.s, self.m, self.prompt_lanes, self.stage_tp1_verify)) return;
     const s = self.s;
     const buf = s.hostGdnLanes();
     @memset(buf, 0);

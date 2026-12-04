@@ -90,6 +90,8 @@ pub fn Ops(comptime Tri: type) type {
         main: ?Main = null,
         /// Where a verify's rows' DFlash2 taps go (the drafter's next rows), when DFlash2 drafts.
         taps: ?@import("dflash_taps.zig").Taps = null,
+        /// Rows available in both shared verify outputs (logits and taps).
+        shared_rows: usize = 0,
 
         const Self = @This();
 
@@ -379,7 +381,7 @@ pub fn Ops(comptime Tri: type) type {
                 if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * o.e.heads.wide() * 2);
                 w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null) 0 else d.streams.ptr, .logits = d.logits.ptr };
             }
-            try o.e.windowsHead(Tri, o.tri, wins, out, o.taps, picks, do_pick, topk_k, download_topk);
+            try @import("cuda_prompt_windows.zig").windowsHeadBounded(o.e, Tri, o.tri, wins, out, o.taps, picks, do_pick, topk_k, download_topk, o.shared_rows);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;

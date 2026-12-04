@@ -218,6 +218,7 @@ extern "C" __global__ void __launch_bounds__(256, 2)
                                 const int* __restrict__ SPR, int H, int HK, int G, int CH, int NCH, float SCALE, int IDW,
                                 int QSA) {
     const int l = fn_lanes::lane(LI, blockIdx.x);
+    if (l < 0) return;
     fn_attn_chunks8_pairs(Q, reinterpret_cast<const uint8_t*>(LP[4 * l]), reinterpret_cast<const uint8_t*>(LP[4 * l + 1]),
                           fn_lanes::shift(LI, l), PO, PM, PL, IDS, NKR, SPR, H, HK, G, CH, NCH, SCALE, IDW, QSA);
 }

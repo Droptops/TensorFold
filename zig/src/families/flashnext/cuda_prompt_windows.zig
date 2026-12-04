@@ -6,6 +6,7 @@ const batch = prompt.batch;
 const pocket = @import("cuda_pocket.zig");
 const vocab = @import("cuda_prompt_wt.zig").vocab;
 const window_graph = @import("cuda_window_graph.zig");
+const gdn_lanes = @import("cuda_batch_gdn_lanes.zig");
 const lockstep = @import("cuda_lockstep.zig");
 const Engine = prompt.Engine;
 const Seq = prompt.Seq;
@@ -44,6 +45,11 @@ pub fn bucketVerifyRows(total: usize, limit: usize) usize {
 
 /// `windows` with optional two-card head reduction: greedy cross-card `pick` (8 B/row) or sampled cross-card top-`k`
 pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, picks: ?[]u32, pick: bool, topk_k: u16, download_topk: bool) !void {
+    return windowsHeadBounded(e, Tri, tri, wins, out, taps, picks, pick, topk_k, download_topk, 0);
+}
+
+/// `shared_rows` is the writable row count common to the logits and DFlash2 tap slabs at their current offsets.
+pub fn windowsHeadBounded(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Window, out: u64, taps: ?@import("dflash_taps.zig").Taps, picks: ?[]u32, pick: bool, topk_k: u16, download_topk: bool, shared_rows: usize) !void {
     if (wins.len == 0) return error.UnexpectedTensor;
     try e.joinRollback();
     const tp2 = @import("cuda_tp2.zig");
@@ -65,8 +71,17 @@ pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
     const mtp_rows = @import("cuda_mtp.zig").round_rows;
     const overlap = @import("dflash.zig").overlapOptOn();
     const use_stack = overlap and wins.len <= 32 and total <= mtp_rows;
-    const can_pad = overlap and window_graph.enabled() and e.graphable() and e.tp2 != null and e.ngram_dev != null and pick and topk_k == 0 and total <= mtp_rows and wins.len <= 16;
-    const padded_cap = if (can_pad) bucketVerifyRows(total, @min(e.chunk, mtp_rows)) else total;
+    const graph = overlap and window_graph.enabled() and e.graphable() and e.ngram_dev != null;
+    const tp2_pad = graph and e.tp2 != null and pick and topk_k == 0 and total <= mtp_rows and wins.len <= gdn_lanes.gdn_lanes_max;
+    const tp1_limit = @min(shared_rows, e.chunk, @import("cuda_mtp.zig").base_rows);
+    const tp1_pad = graph and !e.graphs.shared.off and !e.ranked() and e.heads.eql(.qwen4_moe) and taps != null and
+        wins.len >= 2 and wins.len <= gdn_lanes.gdn_lanes_max and total <= tp1_limit;
+    const padded_cap = if (tp1_pad)
+        bucketVerifyRows(total, tp1_limit)
+    else if (tp2_pad)
+        bucketVerifyRows(total, @min(e.chunk, mtp_rows))
+    else
+        total;
     var lanes_s: [32]batch.Lane = undefined;
     var ids_s: [mtp_rows]u32 = undefined;
     var untaught_s: [mtp_rows]bool = undefined;
@@ -112,12 +127,17 @@ pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
     if (window_graph.enabled() and p.m.pocket == null and e.graphable() and !media) {
         // staged, then the pass as a graph (at two ranks: rank 0's action; device-staged tables enable high replay)
         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, padded_cap);
-        const staged = attn and (head_pick != 0 or topk_k != 0) and
-            @import("cuda_batch_gdn_lanes.zig").canStage(lanes, s, p.m, false) and
+        const staged = attn and (tp1_pad or head_pick != 0 or topk_k != 0) and
+            gdn_lanes.canStage(lanes, s, p.m, false, tp1_pad) and
             for (lanes) |l| {
                 if (l.streams != 0) break false;
             } else true;
-        const run_ids: []const u32 = if (staged and can_pad and padded_cap > total) blk: {
+        p.stage_tp1_verify = tp1_pad and staged;
+        if (p.stage_tp1_verify) {
+            // The graph writes the shared logits slab. The lane destinations and lengths vary across replays.
+            for (lanes) |*l| l.logits = 0;
+        }
+        const run_ids: []const u32 = if (staged and padded_cap > total) blk: {
             @memset(ids_s[total..padded_cap], 0);
             break :blk ids_s[0..padded_cap];
         } else ids;
@@ -127,6 +147,13 @@ pub fn windowsHead(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Windo
         try e.lockGo();
         try window_graph.stageWindow(&p, run_ids, 0);
         try e.graphs.shared.apply(e.gpa, e.stream.*, a, key, window_graph.Chunk(batch.Pass(Tri)){ .p = &p, .ids = run_ids, .pos0 = 0 });
+        if (p.stage_tp1_verify) {
+            at = 0;
+            for (wins) |w| {
+                try p.copy(w.logits, out + at * vocab * 2, w.ids.len * vocab * 2);
+                at += w.ids.len;
+            }
+        }
     } else {
         try e.lockGo();
         try p.chunk(ids, 0, null);

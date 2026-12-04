@@ -229,7 +229,10 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
             }
 
             pub fn ops(self: *Cuda) Ops {
-                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .main = if (self.ranks != null) .{
+                const shared_rows = if (self.dflash) |dr|
+                    @min(self.logits.len / (prompt.vocabulary * 2), @import("dflash.zig").STEP_ROWS - dr.cursor)
+                else 0;
+                return .{ .e = self.engine, .tri = self.tri(), .h = self.head.?, .taps = if (self.dflash) |dr| dr.stepTaps() else null, .shared_rows = shared_rows, .main = if (self.ranks != null) .{
                     .ptr = self,
                     .forward = mainForward,
                     .verify = mainVerify,

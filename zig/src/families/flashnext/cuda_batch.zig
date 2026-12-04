@@ -118,6 +118,8 @@ pub fn Pass(comptime Tri: type) type {
         lanes_attn: bool = false,
         /// This round's DeltaNet + PLE lane descriptors are staged in s.gdn_lanes_tab (reusable verify CUDA graphs).
         lanes_gdn_staged: bool = false,
+        /// A TP1 DFlash2 verify whose outputs fit its bucket's padded rows.
+        stage_tp1_verify: bool = false,
         /// Whether any lane in a staged round carries rollback keeps (decides if fn_gdn_lanes_keep_p launches).
         lanes_gdn_keep: bool = false,
         /// Bucketed grid.x row cap (8/16/32) for staged GDN front, PLE conv, and QSA lane launches.

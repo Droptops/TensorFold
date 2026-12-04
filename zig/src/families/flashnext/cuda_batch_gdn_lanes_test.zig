@@ -68,6 +68,31 @@ fn expectOnce(p: *const Pass, lw: *const Layer, ran: lanes.Ran, launches: usize)
     try t.expectEqual(launches, Mock.calls);
 }
 
+test "window graph stages Qwen4 TP1 GDN descriptors only for bounded verify passes" {
+    var d: cuda.Driver = undefined;
+    var conv: [2]cuda.DeviceBuffer = undefined;
+    var state: [2]cuda.DeviceBuffer = undefined;
+    var ls: [2]parts.Lane = undefined;
+    const active = round(&d, &conv, &state, &ls, 4, null);
+    var lw: Layer = undefined;
+    lw.heads = .qwen4_moe;
+    lw.linear = true;
+    var m: parts.Model = undefined;
+    m.layers = (&lw)[0..1];
+    m.tp2 = null;
+    m.collective = null;
+    var s: parts.Scratch = undefined;
+    s.proj = 0x400000;
+    s.gdn_lanes_tab = 0x500000;
+    _ = env.unsetenv("TF_FLASHNEXT_GDN_LANES");
+    _ = env.unsetenv("TF_FLASHNEXT_GDN_NORM_SHIFT");
+    try t.expect(lanes.canStage(active, &s, m, false, true));
+    try t.expect(!lanes.canStage(active, &s, m, false, false));
+    try t.expect(!lanes.canStage(active, &s, m, true, true));
+    ls[1].seq.state = &.{};
+    try t.expect(!lanes.canStage(active, &s, m, false, true));
+}
+
 test "lanes' DeltaNet steps: one launch a step when the round fits, nothing launched when it falls back" {
     var d: cuda.Driver = undefined;
     d.api.cuLaunchKernel = Mock.launch;
