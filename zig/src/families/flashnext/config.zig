@@ -200,7 +200,11 @@ pub fn parse(gpa: std.mem.Allocator, bytes: []const u8) !Config {
     const root = try object(parsed.value);
     const text = if (root.get("text_config")) |v| if (v == .object and v.object.count() > 0) v.object else root else root;
     const tag = root.get("model_type") orelse text.get("model_type") orelse return error.MissingFlashField;
-    if (tag != .string or !std.mem.eql(u8, tag.string, "qwen4_exp")) return error.NotFlashNext;
+    if (tag != .string) return error.NotFlashNext;
+    if (std.mem.eql(u8, tag.string, "qwen4_moe")) {
+        const inner = text.get("model_type") orelse return error.MissingFlashField;
+        if (inner != .string or !std.mem.eql(u8, inner.string, "qwen4_moe_text")) return error.NotFlashNext;
+    } else if (!std.mem.eql(u8, tag.string, "qwen4_exp")) return error.NotFlashNext;
     const quant_block = quantBlock(root, text);
     const quant = quant_block orelse std.json.ObjectMap.empty;
     if (quant.get("quant_method")) |v| if (v != .null and (v != .string or (!std.mem.eql(u8, v.string, "mlx") and !std.mem.eql(u8, v.string, "affine")))) return error.UnsupportedAffineMode;

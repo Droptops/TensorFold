@@ -2,6 +2,8 @@
 const std = @import("std");
 
 pub fn steps(b: *std.Build, cuda: *std.Build.Module, flashnext: *std.Build.Module, native: *std.Build.Module) void {
+    const fitq = b.addTest(.{ .root_module = flashnext, .filters = &.{ "FITQ admission dry run:", "FITQ dense loader:", "FITQ experts:" } });
+    b.step("test-flashnext-fitq-host", "FITQ header admission, projection and expert mapping without devices").dependOn(&b.addRunArtifact(fitq).step);
     b.step("test-flashnext-warm-host", "Actual CUDA warm image policy and lane admission without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = flashnext, .filters = &.{ "a reply's warm pass", "four concurrent streams all retain MTP", "eight concurrent streams all retain MTP" } })).step);
     const rule_tests = b.createModule(.{ .root_source_file = b.path("zig/src/families/flashnext/cuda_lanes_draft_test.zig"), .target = b.graph.host, .optimize = .debug, .link_libc = true });
     var rule_imports = flashnext.import_table.iterator();

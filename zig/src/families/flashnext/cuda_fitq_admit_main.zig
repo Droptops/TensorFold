@@ -12,7 +12,7 @@ const usage =
     \\              `tensors` map: per tensor kind, shape, code (packed), rot_in / rot_out / sign_in (packed, plain8;
     \\              default 1, 1, null), dtype (exact; default BF16), n / block (signs); parts optional
     \\  --config    the folder of the model's config.json (the n-gram table's hash); default: INPUT's folder, if it has one
-    \\  --layers    decoder layers to admit, e.g. 0-3,47 (default: the input's meta.partial, else all 48 and the ends)
+    \\  --layers    decoder layers to admit, e.g. 0-3,47 (default: the input's meta.partial, else all target layers and the ends)
     \\  --ends      with --layers: the embedding, final mixer, lm_head and MTP head too
     \\  --serve     refuse a whole file whose card-resident weights exceed the engine's room when served by USERS
     \\              streams of CONTEXT tokens with DRAFTING off, mtp or dflash2 (default off): a card's 62.70 GiB

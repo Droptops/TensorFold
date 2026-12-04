@@ -12,47 +12,46 @@ const plan = @import("cuda_shared_plan.zig");
 pub const Q4 = wt.Q4;
 pub const HcW = wt.HcW;
 const Fitq = projection.Fitq;
-const dims = wt.dims;
 const wide = wt.wide;
-const low = wt.low;
-const streams = wt.streams;
-const vocab = wt.vocab;
-const moe_w = wt.moe_w;
-
-/// One record under a module prefix and its rows (k is the projection's).
-pub const Member = struct { name: []const u8, n: usize };
-/// A projection's FITQ members (stitched in order), exact BF16 rows after them, and its K.
-pub const Role = struct { at: []const u8, ms: []const Member, tail: []const Member = &.{}, k: usize };
-
-const qw2 = wt.q_heads * 2 * wt.head_dim;
-const kvw = wt.kv_heads * wt.head_dim;
-pub const gdn_proj: Role = .{ .at = ".linear_attn", .ms = &.{ .{ .name = ".in_proj_qkv", .n = gdn.conv_dim }, .{ .name = ".in_proj_z", .n = gdn.value_dim } }, .tail = &.{ .{ .name = ".in_proj_b", .n = gdn.nv }, .{ .name = ".in_proj_a", .n = gdn.nv } }, .k = dims };
-pub const gdn_out: Role = .{ .at = ".linear_attn", .ms = &.{.{ .name = ".out_proj", .n = dims }}, .k = gdn.value_dim };
-pub const attn_proj: Role = .{ .at = ".self_attn", .ms = &.{ .{ .name = ".q_proj", .n = qw2 }, .{ .name = ".k_proj", .n = kvw }, .{ .name = ".v_proj", .n = kvw }, .{ .name = ".indexer.index_qk_proj", .n = wt.proj_n - qw2 - 2 * kvw } }, .k = dims };
-pub const attn_out: Role = .{ .at = ".self_attn", .ms = &.{.{ .name = ".o_proj", .n = dims }}, .k = wt.out_k };
-pub const ple_key: Role = .{ .at = ".ple", .ms = &.{.{ .name = ".key_proj", .n = wide }}, .k = dims };
-pub const ple_val: Role = .{ .at = ".ple", .ms = &.{.{ .name = ".value_proj", .n = dims }}, .k = dims };
-pub const hc_down: Role = .{ .at = "", .ms = &.{.{ .name = ".input_mix_weight_down", .n = low }}, .tail = &.{.{ .name = ".block_inject_weight", .n = streams }}, .k = wide };
-pub const mix_down: Role = .{ .at = "", .ms = hc_down.ms, .k = wide };
-pub const hc_up: Role = .{ .at = "", .ms = &.{.{ .name = ".input_mix_weight_up", .n = wide }}, .k = low };
-pub const shared_roles = [3]Role{
-    .{ .at = ".shared_expert", .ms = &.{.{ .name = ".gate_proj", .n = moe_w }}, .k = dims },
-    .{ .at = ".shared_expert", .ms = &.{.{ .name = ".up_proj", .n = moe_w }}, .k = dims },
-    .{ .at = ".shared_expert", .ms = &.{.{ .name = ".down_proj", .n = dims }}, .k = moe_w },
-};
+const roles = @import("fitq_roles.zig");
+pub const Member = roles.Member;
+pub const Role = roles.Role;
+pub const mapped = roles.Roles(.{
+    .hidden = wt.dims,
+    .streams = wt.streams,
+    .low = wt.low,
+    .shared = wt.moe_w,
+    .vocab = wt.vocab,
+    .q_heads = wt.q_heads,
+    .kv_heads = wt.kv_heads,
+    .head_dim = wt.head_dim,
+    .index_heads = wt.index_heads,
+    .index_kv_heads = 1,
+    .index_dim = wt.index_dim,
+    .key_heads = gdn.nk,
+    .key_dim = gdn.dk,
+    .value_heads = gdn.nv,
+    .value_dim = gdn.dv,
+});
+pub const gdn_proj = mapped.gdn_proj;
+pub const gdn_out = mapped.gdn_out;
+pub const attn_proj = mapped.attn_proj;
+pub const attn_out = mapped.attn_out;
+pub const ple_key = mapped.ple_key;
+pub const ple_val = mapped.ple_val;
+pub const hc_down = mapped.hc_down;
+pub const mix_down = mapped.mix_down;
+pub const hc_up = mapped.hc_up;
+pub const shared_roles = mapped.shared_roles;
+pub const head_role = mapped.head_role;
+pub const mtp_fc = mapped.mtp_fc;
 pub const head_name = "lm_head.weight";
-/// The plain8 (or packed) head [vocab, dims], read by head().
-pub const head_role: Role = .{ .at = "", .ms = &.{.{ .name = "lm_head", .n = vocab }}, .k = dims };
 /// The trunk's final mixer: a read-out without inject, kept exact by a converter or coded.
 pub const final_mixer = "language_model.model.hyper_connection_mixer";
 /// The MTP head's records under `mtp_root`: fc_embedding, fc_hidden, its final mixer and one full-attention layer.
 pub const mtp_root = "language_model.mtp";
 pub const mtp_mixer = mtp_root ++ ".hyper_connection_mixer";
 pub const mtp_layer = mtp_root ++ ".layers.0";
-pub const mtp_fc = [2]Role{
-    .{ .at = "", .ms = &.{.{ .name = ".fc_embedding", .n = dims }}, .k = dims },
-    .{ .at = "", .ms = &.{.{ .name = ".fc_hidden", .n = dims }}, .k = dims },
-};
 const hc_names = [2][]const u8{ ".attn_hyper_connection", ".mlp_hyper_connection" };
 
 fn nameOf(buf: []u8, root: []const u8, role: Role, m: Member) ![]const u8 {
@@ -127,16 +126,20 @@ pub const LayerGroup = enum {
 
 /// Group `g` of decoder layer `root`'s dense FITQ records at their roles' shapes.
 pub fn admitLayerGroup(store: anytype, root: []const u8, linear: bool, with_ple: bool, g: LayerGroup, buf: []u8) !void {
+    return admitGroupFor(mapped, store, root, linear, with_ple, g, buf);
+}
+
+pub fn admitGroupFor(comptime mapping: type, store: anytype, root: []const u8, linear: bool, with_ple: bool, g: LayerGroup, buf: []u8) !void {
     switch (g) {
-        .attn_readout, .mlp_readout => try admitMixer(store, try std.fmt.bufPrint(buf, "{s}{s}", .{ root, hc_names[@backingInt(g)] }), hc_down),
-        .mixer => for (if (linear) [2]Role{ gdn_proj, gdn_out } else [2]Role{ attn_proj, attn_out }) |r| try admit(store, root, r),
+        .attn_readout, .mlp_readout => try admitMixerFor(mapping, store, try std.fmt.bufPrint(buf, "{s}{s}", .{ root, hc_names[@backingInt(g)] }), mapping.hc_down),
+        .mixer => for (if (linear) [2]Role{ mapping.gdn_proj, mapping.gdn_out } else [2]Role{ mapping.attn_proj, mapping.attn_out }) |r| try admit(store, root, r),
         .ngram => if (with_ple) {
-            for ([2]Role{ ple_key, ple_val }) |r| try admit(store, root, r);
-            try sameKind(store, root, ple_key, ple_val);
+            for ([2]Role{ mapping.ple_key, mapping.ple_val }) |r| try admit(store, root, r);
+            try sameKind(store, root, mapping.ple_key, mapping.ple_val);
         },
         .shared_expert => {
             const mlp = try std.fmt.bufPrint(buf, "{s}.mlp", .{root});
-            for (shared_roles) |r| try admit(store, mlp, r);
+            for (mapping.shared_roles) |r| try admit(store, mlp, r);
         },
     }
 }
@@ -148,14 +151,22 @@ pub fn admitLayer(store: anytype, root: []const u8, linear: bool, with_ple: bool
 
 /// A read-out under `prefix`: `down` (hc_down with block_inject's rows, or mix_down) and its up, one kind.
 pub fn admitMixer(store: anytype, prefix: []const u8, down: Role) !void {
+    return admitMixerFor(mapped, store, prefix, down);
+}
+
+pub fn admitMixerFor(comptime mapping: type, store: anytype, prefix: []const u8, down: Role) !void {
     try admit(store, prefix, down);
-    try admit(store, prefix, hc_up);
-    try sameKind(store, prefix, down, hc_up);
+    try admit(store, prefix, mapping.hc_up);
+    try sameKind(store, prefix, down, mapping.hc_up);
 }
 
 /// The MTP head's fc_embedding and fc_hidden.
 pub fn admitFc(store: anytype) !void {
-    for (mtp_fc) |r| try admit(store, mtp_root, r);
+    return admitFcFor(mapped, store);
+}
+
+pub fn admitFcFor(comptime mapping: type, store: anytype) !void {
+    for (mapping.mtp_fc) |r| try admit(store, mtp_root, r);
 }
 
 /// The MTP head's dense FITQ records at their roles' shapes; a mixer stored exact is admitted as an exact role.

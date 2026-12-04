@@ -15,6 +15,12 @@ pub fn steps(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
         run.setCwd(b.path("."));
         step.dependOn(&run.step);
     }
+    const geometry = b.createModule(.{
+        .root_source_file = b.path("zig/src/families/flashnext/qwen4_moe_fitq_test.zig"),
+        .target = b.graph.host,
+    });
+    geometry.addImport("rope_config", b.createModule(.{ .root_source_file = b.path("zig/src/core/rope_config.zig") }));
+    step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = geometry })).step);
     const tool_fitq = b.createModule(.{ .root_source_file = b.path("zig/src/core/fitq.zig"), .target = target, .optimize = optimize, .link_libc = true });
     const options = b.addOptions();
     options.addOption([]const u8, "golden", golden orelse fixture_dir ++ "/EXPECTED.json");

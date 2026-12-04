@@ -317,17 +317,18 @@ const Run = struct {
     }
 
     /// A decoder layer's groups (`label`: "layer N" or "mtp layer") under `root`, its experts included.
-    fn layer(r: *Run, s: *const Store, comptime label: []const u8, label_args: anytype, root: []const u8, linear: bool, with_ple: bool) !void {
+    fn layer(r: *Run, comptime profile: Profile, s: *const Store, comptime label: []const u8, label_args: anytype, root: []const u8, linear: bool, with_ple: bool) !void {
+        const mapping = profile.mapping();
         var buf: [200]u8 = undefined;
-        try r.group(label ++ " attn read-out", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.attn_readout, &buf });
-        try r.group(label ++ " mlp read-out", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.mlp_readout, &buf });
+        try r.group(label ++ " attn read-out", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.attn_readout, &buf });
+        try r.group(label ++ " mlp read-out", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.mlp_readout, &buf });
         if (linear) {
-            try r.group(label ++ " DeltaNet", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.mixer, &buf });
-        } else try r.group(label ++ " attention", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.mixer, &buf });
-        if (with_ple) try r.group(label ++ " n-gram key/value", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.ngram, &buf });
-        try r.group(label ++ " shared expert", label_args, root, fl.admitLayerGroup, .{ s, root, linear, with_ple, fl.LayerGroup.shared_expert, &buf });
+            try r.group(label ++ " DeltaNet", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.mixer, &buf });
+        } else try r.group(label ++ " attention", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.mixer, &buf });
+        if (with_ple) try r.group(label ++ " n-gram key/value", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.ngram, &buf });
+        try r.group(label ++ " shared expert", label_args, root, fl.admitGroupFor, .{ mapping, s, root, linear, with_ple, fl.LayerGroup.shared_expert, &buf });
         const mlp = try std.fmt.bufPrint(&buf, "{s}.mlp", .{root});
-        try r.group(label ++ " routed experts", label_args, mlp, fe.admit, .{ s, mlp, wt.experts_n, wt.moe_w, wt.dims });
+        try r.group(label ++ " routed experts", label_args, mlp, fe.admit, .{ s, mlp, profile.experts, profile.width, profile.hidden });
     }
 };
 
@@ -341,11 +342,76 @@ fn ngramTable(s: *const Store, want: ple_fitq.Want) !void {
     try ple_fitq.admit(s.index, want, &recs);
 }
 
+const roles = @import("fitq_roles.zig");
+const Profile = struct {
+    layers: usize,
+    experts: usize,
+    width: usize,
+    hidden: usize,
+    qwen4: bool = false,
+
+    fn mapping(comptime p: Profile) type {
+        return if (p.qwen4) roles.Roles(roles.qwen4_moe) else fl.mapped;
+    }
+};
+
+const flash_profile: Profile = .{ .layers = wt.layers_n, .experts = wt.experts_n, .width = wt.moe_w, .hidden = wt.dims };
+const qwen_profile: Profile = .{ .layers = 40, .experts = 256, .width = 512, .hidden = roles.qwen4_moe.hidden, .qwen4 = true };
+
+fn qwen4Config(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
+    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+    defer gpa.free(path);
+    const raw = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 24)) catch |e| switch (e) {
+        error.FileNotFound => return false,
+        else => return e,
+    };
+    defer gpa.free(raw);
+    const parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.UnsupportedCheckpoint;
+    const tag = parsed.value.object.get("model_type") orelse return false;
+    if (tag != .string or !std.mem.eql(u8, tag.string, "qwen4_moe")) return false;
+    const config = @import("cuda_config.zig").textOf(parsed.value.object);
+    const g = roles.qwen4_moe;
+    const fields = .{
+        .{ "num_hidden_layers", qwen_profile.layers },    .{ "num_experts", qwen_profile.experts },
+        .{ "moe_intermediate_size", qwen_profile.width }, .{ "hidden_size", qwen_profile.hidden },
+        .{ "full_attention_interval", 4 },                .{ "num_experts_per_tok", 8 },
+        .{ "shared_expert_intermediate_size", g.shared }, .{ "vocab_size", g.vocab },
+        .{ "num_attention_heads", g.q_heads },            .{ "num_key_value_heads", g.kv_heads },
+        .{ "head_dim", g.head_dim },                      .{ "indexer_n_heads", g.index_heads },
+        .{ "indexer_kv_heads", g.index_kv_heads },        .{ "indexer_head_dim", g.index_dim },
+        .{ "linear_key_head_dim", g.key_dim },            .{ "linear_value_head_dim", g.value_dim },
+        .{ "linear_num_key_heads", g.key_heads },         .{ "linear_num_value_heads", g.value_heads },
+        .{ "hc_count", g.streams },                       .{ "hc_lowrank", g.low },
+    };
+    inline for (fields) |field| {
+        const value = config.get(field[0]) orelse return error.UnsupportedCheckpoint;
+        if (value != .integer or value.integer != field[1]) return error.UnsupportedCheckpoint;
+    }
+    const types = config.get("layer_types") orelse return error.UnsupportedCheckpoint;
+    if (types != .array or types.array.items.len != qwen_profile.layers) return error.UnsupportedCheckpoint;
+    for (types.array.items, 0..) |v, i| {
+        if (v != .string or !std.mem.eql(u8, v.string, if (wt.linearLayer(i)) "linear_attention" else "full_attention"))
+            return error.UnsupportedCheckpoint;
+    }
+    const ple_ids = config.get("ple_layer_ids") orelse return error.UnsupportedCheckpoint;
+    if (ple_ids != .array or ple_ids.array.items.len != 1 or ple_ids.array.items[0] != .integer or ple_ids.array.items[0].integer != wt.ple_layer + 1)
+        return error.UnsupportedCheckpoint;
+    return true;
+}
+
 /// Every role group of `s` through the engine's admission, each refusal on `out` as `REFUSED <group> <root>: ...`.
 pub fn run(gpa: std.mem.Allocator, io: std.Io, s: *const Store, opt: Options, out: *std.Io.Writer) !Summary {
+    if (opt.config_dir) |dir| if (try qwen4Config(gpa, io, dir)) return runFor(qwen_profile, gpa, io, s, opt, out);
+    return runFor(flash_profile, gpa, io, s, opt, out);
+}
+
+fn runFor(comptime profile: Profile, gpa: std.mem.Allocator, io: std.Io, s: *const Store, opt: Options, out: *std.Io.Writer) !Summary {
+    const mapping = profile.mapping();
     var r: Run = .{ .out = out, .verbose = opt.verbose };
     const all = blk: {
-        var a: [wt.layers_n]usize = undefined;
+        var a: [profile.layers]usize = undefined;
         for (&a, 0..) |*l, i| l.* = i;
         break :blk a;
     };
@@ -353,12 +419,15 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, s: *const Store, opt: Options, ou
     const ends = opt.ends orelse if (opt.layers != null) false else if (s.partial) |p| p.ends else true;
     var root_buf: [96]u8 = undefined;
     for (layers) |i| {
-        if (i >= wt.layers_n) {
-            try r.skip("layer {d}: Flash Next has {d} decoder layers", .{ i, wt.layers_n });
+        if (i >= profile.layers) {
+            if (profile.qwen4) {
+                r.sum.refused += 1;
+                try out.print("REFUSED layer {d}: target has {d} decoder layers\n", .{ i, profile.layers });
+            } else try r.skip("layer {d}: Flash Next has {d} decoder layers", .{ i, profile.layers });
             continue;
         }
         const root = try std.fmt.bufPrint(&root_buf, "language_model.model.layers.{d}", .{i});
-        try r.layer(s, "layer {d}", .{i}, root, wt.linearLayer(i), i == wt.ple_layer);
+        try r.layer(profile, s, "layer {d}", .{i}, root, wt.linearLayer(i), i == wt.ple_layer);
         if (i != wt.ple_layer) continue;
         // the table's shards are written with the ends (a converter's layer-set file holds only its constants)
         if (!ends) {
@@ -377,13 +446,13 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, s: *const Store, opt: Options, ou
         try r.group("n-gram table", .{}, "model.language_model.layers.1.ple.ple_embedding", ngramTable, .{ s, g.hash.fitqWant() });
     }
     if (ends) {
-        try r.group("embedding", .{}, embed.weight_name, embed.admitFitq, .{ s, wt.vocab, wt.dims });
-        try r.group("final mixer", .{}, fl.final_mixer, fl.admitMixer, .{ s, fl.final_mixer, fl.mix_down });
-        try r.group("lm_head", .{}, fl.head_name, fl.admit, .{ s, "", fl.head_role });
+        try r.group("embedding", .{}, embed.weight_name, embed.admitFitq, .{ s, wt.vocab, profile.hidden });
+        try r.group("final mixer", .{}, fl.final_mixer, fl.admitMixerFor, .{ mapping, s, fl.final_mixer, mapping.mix_down });
+        try r.group("lm_head", .{}, fl.head_name, fl.admit, .{ s, "", mapping.head_role });
         if (hasPrefix(s, "mtp.") or hasPrefix(s, fl.mtp_root ++ ".")) {
-            try r.group("mtp fc", .{}, fl.mtp_root, fl.admitFc, .{s});
-            try r.group("mtp mixer", .{}, fl.mtp_mixer, fl.admitMixer, .{ s, fl.mtp_mixer, fl.mix_down });
-            try r.layer(s, "mtp layer", .{}, fl.mtp_layer, false, false);
+            try r.group("mtp fc", .{}, fl.mtp_root, fl.admitFcFor, .{ mapping, s });
+            try r.group("mtp mixer", .{}, fl.mtp_mixer, fl.admitMixerFor, .{ mapping, s, fl.mtp_mixer, mapping.mix_down });
+            try r.layer(profile, s, "mtp layer", .{}, fl.mtp_layer, false, false);
         } else try r.skip("mtp head: the file holds no MTP record (served with drafts off)", .{});
     }
     var sum = r.sum;
@@ -400,7 +469,10 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, s: *const Store, opt: Options, ou
             } else try out.print("card-resident: {d:.2} GiB ({d} B), cap {d:.2} GiB\n", .{ gib, sum.card_bytes, capg });
         },
         .none => try out.print("card-resident: {d:.2} GiB ({d} B), no cap\n", .{ gib, sum.card_bytes }),
-        .computed => {
+        .computed => if (profile.qwen4) {
+            sum.refused += 1;
+            try out.print("REFUSED card budget: Qwen4 MoE runtime scratch is unqualified; use --card-cap for a weight-only check\n", .{});
+        } else {
             try out.print("card-resident: {d:.2} GiB ({d} B) drafting off, one card\n", .{ gib, sum.card_bytes });
             // drafting streams keep pending DeltaNet rows as the load sets it: not at --tp 2 (cuda_lanes_load)
             const Draft = @import("cuda_mtp_draft.zig").Draft;

@@ -37,21 +37,25 @@ const Map = struct {
 
     /// Decoder layer `i` as a converter names it (model.language_model.): 4-bit dense roles, 3-bit experts.
     fn layer(m: *Map, i: usize) !void {
+        return m.layerFor(fl.mapped, i, wt.experts_n, wt.moe_w, wt.dims);
+    }
+
+    fn layerFor(m: *Map, comptime mapping: type, i: usize, count: usize, width: usize, hidden: usize) !void {
         var root_buf: [96]u8 = undefined;
         var at: [160]u8 = undefined;
         var buf: [256]u8 = undefined;
         const root = try std.fmt.bufPrint(&root_buf, L ++ "{d}", .{i});
         for ([_][]const u8{ ".attn_hyper_connection", ".mlp_hyper_connection" }) |h| {
             const p = try std.fmt.bufPrint(&at, "{s}{s}", .{ root, h });
-            try m.role(p, fl.hc_down, "t4");
-            try m.role(p, fl.hc_up, "t4");
+            try m.role(p, mapping.hc_down, "t4");
+            try m.role(p, mapping.hc_up, "t4");
         }
-        for (if (wt.linearLayer(i)) [2]fl.Role{ fl.gdn_proj, fl.gdn_out } else [2]fl.Role{ fl.attn_proj, fl.attn_out }) |r| try m.role(root, r, "t4");
+        for (if (wt.linearLayer(i)) [2]fl.Role{ mapping.gdn_proj, mapping.gdn_out } else [2]fl.Role{ mapping.attn_proj, mapping.attn_out }) |r| try m.role(root, r, "t4");
         const mlp = try std.fmt.bufPrint(&at, "{s}.mlp", .{root});
-        for (fl.shared_roles) |r| try m.role(mlp, r, "t4");
-        for (0..wt.experts_n) |e| {
-            try m.put(try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_up", .{ mlp, e }), "t3", 2 * wt.moe_w, wt.dims);
-            try m.put(try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down", .{ mlp, e }), "t3", wt.dims, wt.moe_w);
+        for (mapping.shared_roles) |r| try m.role(mlp, r, "t4");
+        for (0..count) |e| {
+            try m.put(try std.fmt.bufPrint(&buf, "{s}.experts.{d}.gate_up", .{ mlp, e }), "t3", 2 * width, hidden);
+            try m.put(try std.fmt.bufPrint(&buf, "{s}.experts.{d}.down", .{ mlp, e }), "t3", hidden, width);
         }
     }
 
@@ -246,4 +250,22 @@ test "FITQ admission dry run: 0 mtp.* tensors with DFlash2 serving is admitted a
     try t.expectEqual(@as(usize, 0), sum.refused);
     try t.expectEqual(@as(usize, 1), sum.skipped);
     try t.expect(std.mem.indexOf(u8, report.written(), "SKIPPED mtp head:") != null);
+}
+
+test "FITQ admission dry run: Qwen4 target geometry selects 256 experts for both layer types" {
+    const roles = @import("fitq_roles.zig");
+    var m = Map.init();
+    defer m.deinit();
+    for ([_]usize{ 3, 4 }) |i| try m.layerFor(roles.Roles(roles.qwen4_moe), i, 256, 512, 2048);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(t.io, .{ .sub_path = "config.json", .data = @embedFile("fixtures/qwen4_moe.json") });
+    const dir = try tmp.dir.realPathFileAlloc(t.io, ".", m.arena.allocator());
+    var report: std.Io.Writer.Allocating = .init(t.allocator);
+    defer report.deinit();
+    var store = try dry.parse(t.allocator, try m.text(), &report.writer);
+    defer store.deinit();
+    const result = try dry.run(t.allocator, t.io, &store, .{ .config_dir = dir }, &report.writer);
+    try t.expectEqual(@as(usize, 10), result.admitted);
+    try t.expectEqual(@as(usize, 0), result.skipped + result.refused);
 }

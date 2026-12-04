@@ -348,7 +348,7 @@ pub const Store = struct {
         self.rel = &.{};
     }
 
-    fn contains(self: *const Store, name: []const u8) bool {
+    pub fn contains(self: *const Store, name: []const u8) bool {
         return switch (self.names) {
             .index => |p| if (p.value.object.get("weight_map")) |wm| wm.object.contains(name) else false,
             .fitq => |*ck| ck.has(name),
@@ -430,21 +430,7 @@ pub const Store = struct {
 };
 
 /// The stored name of `requested` in `store` (any with `contains`): itself or its alias, null when neither is there.
-pub fn storedName(store: anytype, requested: []const u8, buf: []u8) !?[]const u8 {
-    if (store.contains(requested)) return requested;
-    const aliases = .{
-        .{ "language_model.model.", "model.language_model." },
-        .{ "language_model.lm_head.", "lm_head." },
-        .{ "language_model.mtp.", "mtp." },
-    };
-    inline for (aliases) |pair| {
-        if (std.mem.startsWith(u8, requested, pair[0])) {
-            const name = try std.fmt.bufPrint(buf, "{s}{s}", .{ pair[1], requested[pair[0].len..] });
-            if (store.contains(name)) return name;
-        }
-    }
-    return null;
-}
+pub const storedName = @import("tensor_name.zig").storedName;
 
 /// A FITQ file's stored name of `requested` (storedName), or a refusal naming it (`store.refuse`); a record the reader
 pub fn fitqKey(store: anytype, requested: []const u8, buf: []u8) ![]const u8 {
@@ -461,7 +447,7 @@ pub fn fitqKey(store: anytype, requested: []const u8, buf: []u8) ![]const u8 {
 const Skips = struct {
     index: core.fitq.Index,
 
-    fn contains(s: Skips, name: []const u8) bool {
+    pub fn contains(s: Skips, name: []const u8) bool {
         return s.index.skip(name) != null;
     }
 };

@@ -1,4 +1,4 @@
-//! incoai/Qwen3.8-Flash-Next-DFlash2's config.json: the one shape this drafter port runs, every other refused by field.
+//! Validate a DFlash2 config against the target that supplies its hidden states.
 const std = @import("std");
 
 /// The target layers whose completed outputs (the mean of the 4 hyper-connection streams) the drafter reads.
@@ -24,10 +24,24 @@ pub const Config = struct {
     eps: f32 = 1e-6,
     theta: f32 = 10000,
 
+    target_layer_ids: [5]u32 = taps,
+    causal: bool = false,
+
     /// A row of taps: the five layers' hidden rows side by side.
     pub fn tapWidth(c: Config) u32 {
         return @as(u32, taps.len) * c.hidden;
     }
+};
+
+pub const qwen4_moe = Config{
+    .hidden = 2048,
+    .intermediate = 6144,
+    .heads = 16,
+    .kv_heads = 2,
+    .target_layers = 40,
+    .theta = 10_000_000,
+    .target_layer_ids = .{ 19, 23, 27, 31, 35 },
+    .causal = true,
 };
 
 pub const Refusal = error{ FlashNextDFlash2Schema, FlashNextDFlash2Shape, FlashNextDFlash2Taps, FlashNextDFlash2Attention };
@@ -59,6 +73,10 @@ fn text(o: std.json.ObjectMap, name: []const u8, wanted: []const u8) Refusal!voi
 
 /// The drafter's config.json text as the published Flash Next DFlash2, or the refusal naming what differs.
 pub fn parse(gpa: std.mem.Allocator, raw: []const u8) !Config {
+    return parseForTarget(gpa, raw, .{});
+}
+
+pub fn parseForTarget(gpa: std.mem.Allocator, raw: []const u8, target: Config) !Config {
     const p = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
     defer p.deinit();
     const o = try object(p.value);
@@ -68,10 +86,19 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8) !Config {
     try text(o, "model_type", "qwen3");
     try text(o, "hidden_act", "silu");
     const causal = o.get("is_causal") orelse return error.FlashNextDFlash2Schema;
-    if (causal != .bool or causal.bool) return error.FlashNextDFlash2Attention;
+    if (causal != .bool or causal.bool != target.causal) return error.FlashNextDFlash2Attention;
     const rope = try object(o.get("rope_parameters"));
     try text(rope, "rope_type", "default");
-    if (o.get("rope_scaling")) |v| if (v != .null) return error.FlashNextDFlash2Attention;
+    if (target.causal and try number(rope, "partial_rotary_factor") != 1) return error.FlashNextDFlash2Attention;
+    if (o.get("rope_scaling")) |v| if (v != .null) {
+        const scaling = try object(v);
+        if (!target.causal) return error.FlashNextDFlash2Attention;
+        try text(scaling, "rope_type", "default");
+        const fope = scaling.get("use_fope") orelse return error.FlashNextDFlash2Schema;
+        if (fope != .bool or fope.bool) return error.FlashNextDFlash2Attention;
+        if (try number(scaling, "rope_theta") != target.theta or try number(scaling, "partial_rotary_factor") != 1)
+            return error.FlashNextDFlash2Attention;
+    };
     const c = Config{
         .hidden = try integer(o, "hidden_size"),
         .intermediate = try integer(o, "intermediate_size"),
@@ -80,7 +107,9 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8) !Config {
         .kv_heads = try integer(o, "num_key_value_heads"),
         .head_dim = try integer(o, "head_dim"),
         .vocab = try integer(o, "vocab_size"),
-        .target_layers = try integer(o, "num_target_layers"),
+        .target_layers = if (target.causal and (o.get("num_target_layers") orelse return error.FlashNextDFlash2Schema) == .null) target.target_layers else try integer(o, "num_target_layers"),
+        .causal = causal.bool,
+        .target_layer_ids = target.target_layer_ids,
         .block = try integer(d, "block_size"),
         .mask = try integer(d, "mask_token_id"),
         .window = try integer(o, "sliding_window"),
@@ -93,11 +122,11 @@ pub fn parse(gpa: std.mem.Allocator, raw: []const u8) !Config {
     };
     const ids = d.get("target_layer_ids") orelse return error.FlashNextDFlash2Schema;
     if (ids != .array or ids.array.items.len != taps.len) return error.FlashNextDFlash2Taps;
-    for (ids.array.items, taps) |v, want| if (v != .integer or v.integer != want) return error.FlashNextDFlash2Taps;
+    for (ids.array.items, target.target_layer_ids) |v, want| if (v != .integer or v.integer != want) return error.FlashNextDFlash2Taps;
     const types = o.get("layer_types") orelse return error.FlashNextDFlash2Schema;
     if (types != .array or types.array.items.len != c.layers) return error.FlashNextDFlash2Schema;
     for (types.array.items) |v| if (v != .string or !std.mem.eql(u8, v.string, "sliding_attention")) return error.FlashNextDFlash2Attention;
-    if (!std.meta.eql(c, Config{})) return error.FlashNextDFlash2Shape;
+    if (!std.meta.eql(c, target)) return error.FlashNextDFlash2Shape;
     return c;
 }
 
