@@ -4,14 +4,14 @@ const cuda = @import("cuda");
 const wt = @import("cuda_prompt_wt.zig");
 const batch = @import("cuda_batch.zig");
 const HcKeep = batch.HcKeep;
-const dims = wt.dims;
-const wide = wt.wide;
 const streams = wt.streams;
 const vocab = wt.vocab;
-const pss_n = batch.pss_n;
 pub fn head(self: anytype, logits_host: ?[]u8) !void {
     const s = self.s;
     const n = self.rows;
+    const dims = self.m.hidden;
+    const wide = dims * streams;
+    const pss_n = wide / 256;
     const mixer_keep: HcKeep = if (self.hooks.keep) |kp| kp.mixer else .{};
     switch (self.hooks.logits) {
         .none => {

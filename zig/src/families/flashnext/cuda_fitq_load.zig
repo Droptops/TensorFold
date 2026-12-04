@@ -12,7 +12,6 @@ const plan = @import("cuda_shared_plan.zig");
 pub const Q4 = wt.Q4;
 pub const HcW = wt.HcW;
 const Fitq = projection.Fitq;
-const wide = wt.wide;
 const roles = @import("fitq_roles.zig");
 pub const Member = roles.Member;
 pub const Role = roles.Role;
@@ -33,6 +32,7 @@ pub const mapped = roles.Roles(.{
     .value_heads = gdn.nv,
     .value_dim = gdn.dv,
 });
+pub const qwen4 = roles.Roles(roles.qwen4_moe);
 pub const gdn_proj = mapped.gdn_proj;
 pub const gdn_out = mapped.gdn_out;
 pub const attn_proj = mapped.attn_proj;
@@ -171,9 +171,13 @@ pub fn admitFcFor(comptime mapping: type, store: anytype) !void {
 
 /// The MTP head's dense FITQ records at their roles' shapes; a mixer stored exact is admitted as an exact role.
 pub fn admitHead(store: anytype, buf: []u8) !void {
-    try admitFc(store);
-    try admitMixer(store, mtp_mixer, mix_down);
-    try admitLayer(store, mtp_layer, false, false, buf);
+    return admitHeadFor(mapped, store, buf);
+}
+
+pub fn admitHeadFor(comptime mapping: type, store: anytype, buf: []u8) !void {
+    try admitFcFor(mapping, store);
+    try admitMixerFor(mapping, store, mtp_mixer, mapping.mix_down);
+    for (std.enums.values(LayerGroup)) |g| try admitGroupFor(mapping, store, mtp_layer, false, false, g, buf);
 }
 
 /// A read-out's down and up, and the n-gram key and value, are stored as one kind: both exact or both coded.
@@ -371,13 +375,15 @@ fn exactLoad(gpa: std.mem.Allocator, d: anytype, store: anytype, root: []const u
 pub fn hc(gpa: std.mem.Allocator, driver: *cuda.Driver, u: *fm.Uploads, store: anytype, prefix: []const u8, inject: bool) !HcW {
     var buf: [256]u8 = undefined;
     const stored = try store.record(try std.fmt.bufPrint(&buf, "{s}{s}.weight", .{ prefix, hc_down.ms[0].name }));
-    if (stored.kind == .exact) return wt.loadHc(gpa, driver, store, prefix, inject);
+    const qwen = store.isQwen4Moe();
+    if (!qwen and stored.kind == .exact) return wt.loadHc(gpa, driver, store, prefix, inject);
     const gamma = try store.normScale(gpa, try store.tensor(try std.fmt.bufPrint(&buf, "{s}.hc_norm.weight", .{prefix})));
     defer gpa.free(gamma);
-    if (gamma.len != wide) return error.UnexpectedTensor;
-    var down = try load(gpa, u, store, prefix, if (inject) hc_down else mix_down);
+    const down_role = if (qwen) (if (inject) qwen4.hc_down else qwen4.mix_down) else (if (inject) hc_down else mix_down);
+    if (gamma.len != down_role.k) return error.UnexpectedTensor;
+    var down = try load(gpa, u, store, prefix, down_role);
     errdefer down.free();
-    var up = try load(gpa, u, store, prefix, hc_up);
+    var up = try load(gpa, u, store, prefix, if (qwen) qwen4.hc_up else hc_up);
     errdefer up.free();
     const scale = try cuda.DeviceBuffer.fromHost(u.d, std.mem.sliceAsBytes(gamma));
     return .{ .scale = scale, .down = down, .up = up, .n_down = down.n, .has_inj = @intFromBool(inject) };
@@ -392,7 +398,7 @@ pub fn shared(gpa: std.mem.Allocator, u: *fm.Uploads, store: anytype, mlp: []con
     };
     var made: usize = 0;
     errdefer for (out[0..made]) |*p| p.free();
-    for (shared_roles, &out) |r, *p| {
+    for (if (store.isQwen4Moe()) qwen4.shared_roles else shared_roles, &out) |r, *p| {
         p.* = try loadSplit(gpa, u, store, mlp, r, split);
         made += 1;
     }
@@ -401,7 +407,7 @@ pub fn shared(gpa: std.mem.Allocator, u: *fm.Uploads, store: anytype, mlp: []con
 
 /// The plain8 (or packed) head [vocab, dims]; under `split` the rank's vocabulary rows (rank 1's ids from 124,160).
 pub fn head(gpa: std.mem.Allocator, u: *fm.Uploads, store: anytype, split: ?Split) !Q4 {
-    return loadSplit(gpa, u, store, "", head_role, split);
+    return loadSplit(gpa, u, store, "", if (store.isQwen4Moe()) qwen4.head_role else head_role, split);
 }
 
 test {

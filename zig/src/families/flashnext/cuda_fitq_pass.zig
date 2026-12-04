@@ -124,7 +124,7 @@ pub fn down(k: *const Kernels, s: cuda.Stream, hc_w: HcW, norm: u64, part: u64, 
     try kit.run(s, try kit.table(f.first(), kit.ybf), norm, n);
     try kit.widen(s, kit.ybf, part, n * hc_w.n_down);
     const tw = f.tail orelse return;
-    try k.nativeMatmul(s, norm, wide, n, tw, kit.tail, native_part, .f32);
+    try k.nativeMatmul(s, norm, hc_w.down.k, n, tw, kit.tail, native_part, .f32);
     try ops.copyCols(k, s, kit.tail, 2 * tw.n, part + @as(u64, f.tail_col) * 4, 2 * hc_w.n_down, 2 * tw.n, n);
 }
 
@@ -137,7 +137,7 @@ pub fn feedOn() bool {
 /// The producer rows hc_w's down takes from writebackNorm, or null when its read-out runs the producer itself.
 pub fn downFeed(pass: anytype, hc_w: HcW) ?@import("cuda_glue.zig").HcFeed {
     const glue = g_feed;
-    if (!feedOn() or pass.tri.own == null) return null;
+    if (hc_w.down.k != wide or !feedOn() or pass.tri.own == null) return null;
     const kit = pass.k.fitq orelse return null;
     const f = hc_w.down.fitq orelse return null;
     const t = kit.table(f.first(), kit.ybf) catch return null;
@@ -159,11 +159,11 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     const up = hc_w.up.fitq orelse return error.UnexpectedTensor;
     const inj_ptr = if (hc_w.has_inj == 1) s.inj else s.act;
     const glue = pass.tri.own;
-    if (!feedOn() or glue == null) {
+    if (hc_w.down.k != wide or !feedOn() or glue == null) {
         try down(pass.k, pass.stream, hc_w, s.norm, s.hc_part, s.native_part, n);
-        try pass.tri.hcReduceAct(s.hc_part, s.act, s.xs_act, inj_ptr, 1, n, streams, low, hc_w.n_down, hc_w.has_inj);
+        try pass.tri.hcReduceAct(s.hc_part, s.act, s.xs_act, inj_ptr, 1, n, streams, hc_w.up.k, hc_w.n_down, hc_w.has_inj);
         try kit.run(pass.stream, try kit.table(up.first(), s.hc_up), s.act, n);
-        return pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, dims, streams);
+        return pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, hc_w.down.k / streams, streams);
     }
     const g = glue.?;
     const f = hc_w.down.fitq orelse return error.UnexpectedTensor;
@@ -346,14 +346,14 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
 pub fn sharedDown(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: usize, keep_bf16: bool) !void {
     const sh = &native.shared;
     const fd = sh[2].fitq orelse return error.UnsupportedQuantization;
-    if (sh[2].n != dims) return error.UnsupportedQuantization;
+    if (sh[2].n != pass.s.hidden) return error.UnsupportedQuantization;
     const side = @import("cuda_batch_side.zig");
     const kit = pass.k.fitq orelse return error.UnsupportedQuantization;
     const ys = if (kit.ys != 0) kit.ys else kit.ybf;
     try kit.runSide(st, try kit.table(fd.first(), ys), input, n);
     if (keep_bf16) return;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
-    try kit.widen(st, ys, side.downOut(pass, n), n * dims);
+    try kit.widen(st, ys, side.downOut(pass, n), n * pass.s.hidden);
     try side.scatter(pass, glue, st, n);
 }
 
@@ -368,7 +368,7 @@ pub fn shared(pass: anytype, st: cuda.Stream, native: anytype, n: usize, keep_bf
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
     // Kit.ys set: the calls were planned into the side region (own producer rows, scratch and bf16 rows), so they run o
     try kit.runSide(st, try kit.table(sh[0].fitq.?.first(), s.shared_gate), s.mixed, n);
-    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, moe_w);
+    try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, sh[0].n);
     if (sh[2].fitq == null) return side.down(pass, st, s.shared_act, native, n);
     return sharedDown(pass, st, s.shared_act, native, n, keep_bf16);
 }
@@ -387,7 +387,7 @@ pub fn head(pass: anytype, w: Q4, out: u64, n: usize) !void {
     var r0: usize = 0;
     while (r0 < n) : (r0 += kit.head_rows) {
         const b = @min(kit.head_rows, n - r0);
-        try kit.run(pass.stream, t, pass.s.mixed + r0 * dims * 2, b);
+        try kit.run(pass.stream, t, pass.s.mixed + r0 * pass.s.hidden * 2, b);
         if (split) |x| {
             if (topk_k != 0) {
                 try tp2.headTopkBlock(pass, x, kit.head, w.n, b, r0, n, topk_k, topk_buf);
@@ -407,7 +407,7 @@ pub fn headLocal(pass: anytype, w: Q4, dst: u64, n: usize) !void {
     var r0: usize = 0;
     while (r0 < n) : (r0 += kit.head_rows) {
         const b = @min(kit.head_rows, n - r0);
-        try kit.run(pass.stream, t, pass.s.mixed + r0 * dims * 2, b);
+        try kit.run(pass.stream, t, pass.s.mixed + r0 * pass.s.hidden * 2, b);
         try pass.copy(dst + r0 * w.n * 2, kit.head, b * w.n * 2);
     }
 }

@@ -36,7 +36,7 @@ __device__ __forceinline__ AttnChunk attnChunkAt(const long long* __restrict__ s
     if (lo < 0) lo = 0;
     a.lo = lo;
     a.n_ctx = start > lo ? start - lo : 0;
-    const long long T = a.n_ctx + BLOCK, L = (T + CH - 1) / CH;
+    const long long T = a.n_ctx + blockKeys(j), L = (T + CH - 1) / CH;
     a.n0 = (long long)c * L;
     a.n1 = a.n0 + L < T ? a.n0 + L : T;
     return a;
@@ -82,8 +82,8 @@ __device__ __forceinline__ void attnAhead(const AttnChunk& a, int s, int kh, con
             if (n + u >= a.n1) break;
             bool ring;
             const long long at = attnKeyAt(n + u, a.n_ctx, a.lo, s, ring);
-            kw[u] = *reinterpret_cast<const uint2*>((ring ? K : kb) + at * KVW + kh * HD + a.lane * 4);
-            vw[u] = *reinterpret_cast<const uint2*>((ring ? V : vb) + at * KVW + kh * HD + a.lane * 4);
+            kw[u] = *reinterpret_cast<const uint2*>((ring ? K : kb) + at * KVW + kvHead(kh) * HD + a.lane * 4);
+            vw[u] = *reinterpret_cast<const uint2*>((ring ? V : vb) + at * KVW + kvHead(kh) * HD + a.lane * 4);
         }
 #pragma unroll
         for (int u = 0; u < ATTN_AHEAD; ++u) {
@@ -203,12 +203,12 @@ extern "C" __global__ void __launch_bounds__(128) df_attn_mma(const __nv_bfloat1
             const __nv_bfloat16 *kr, *vr;
             if (!in || n < n_ctx) {
                 const long long slot = in ? (lo0 + n) % WIN : 0;
-                kr = K + slot * KVW + kh * HD + (i % C) * 8;
-                vr = V + slot * KVW + kh * HD + (i % C) * 8;
+                kr = K + slot * KVW + kvHead(kh) * HD + (i % C) * 8;
+                vr = V + slot * KVW + kvHead(kh) * HD + (i % C) * 8;
             } else {
                 const long long rb = (long long)s * BLOCK + (n - n_ctx);
-                kr = kb + rb * KVW + kh * HD + (i % C) * 8;
-                vr = vb + rb * KVW + kh * HD + (i % C) * 8;
+                kr = kb + rb * KVW + kvHead(kh) * HD + (i % C) * 8;
+                vr = vb + rb * KVW + kvHead(kh) * HD + (i % C) * 8;
             }
             qmm_frag::cp16z(ks + sw(i / C, i % C), kr, in);
             qmm_frag::cp16z(vs + sw(i / C, i % C), vr, in);
@@ -232,7 +232,7 @@ extern "C" __global__ void __launch_bounds__(128) df_attn_mma(const __nv_bfloat1
                     qmm_frag::mma(sc[n + 1], qa[k], b[2], b[3]);
                 }
             }
-        auto vis = [&](long long n) { return n < n1 && (n >= n_ctx || lo0 + n >= my_lo); };
+        auto vis = [&](long long n) { return n < n1 && n < n_ctx + blockKeys(g8) && (n >= n_ctx || lo0 + n >= my_lo); };
         float tm = -INFINITY;
 #pragma unroll
         for (int n = 0; n < 4; ++n) {

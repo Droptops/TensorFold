@@ -9,12 +9,13 @@ const exchange = @import("cuda_moe_exchange.zig");
 const Kernels = @import("cuda_batch_kernels.zig").Kernels;
 const fitq_experts = @import("cuda_fitq_experts.zig");
 
-const dims = wt.dims;
+
 const experts_n = wt.experts_n;
 
 /// moeBlockKeep's native layer: each routed pair's fp32 row into y [pairs, dims], the shared slot's on rank 0 (two
 pub fn run(self: anytype, native: *const mixed.Owned, n: usize, pairs: usize, plan: cuda.grouped.Plan, xin_ready: bool, ep_ready: bool) !void {
     const s = self.s;
+    const dims = s.hidden;
     if (native.tfq3) |*tl| {
         const tk = if (self.k.tfq3) |*t| t else return error.UnsupportedQuantization;
         const y_bytes = exchange.clearedRows(native.world, n) * s.slots * dims * 4;

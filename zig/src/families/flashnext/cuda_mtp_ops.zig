@@ -111,7 +111,7 @@ pub fn Ops(comptime Tri: type) type {
             try o.forwardMain(seq, ids[at..stop], .{ .logits = if (last) .last else .none, .streams = d.streams.ptr, .prompt = true, .marks = marks });
             const head_to = @min(stop, ids.len - 1);
             if (head_to > at) try o.forwardPrefill(d, ids[at + 1 .. head_to + 1], d.streams.ptr);
-            if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * wide * 2;
+            if (last) d.prompt_last = d.streams.ptr + (stop - 1 - at) * o.e.heads.wide() * 2;
         }
 
         /// The whole prompt a chunk of the engine's rows at a time, from an empty head cache.
@@ -166,7 +166,7 @@ pub fn Ops(comptime Tri: type) type {
                 p.rows = m;
                 p.pos0 = d.len;
                 try p.stage(next[at..][0..m]);
-                const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = rows + at * wide * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean };
+                const one: pieces.Piece(Self, batch.Pass(Tri)) = .{ .o = o, .p = &p, .d = d, .input = rows + at * o.e.heads.wide() * 2, .m = m, .last = at + m == next.len, .score = at + m == next.len and scores, .kv_only = lean };
                 try pieces.runPiece(one, score_rows);
                 d.len += m;
                 at += m;
@@ -376,14 +376,14 @@ pub fn Ops(comptime Tri: type) type {
                 d.rows = n;
                 d.history = seq.history;
                 @memcpy(d.ids[0..n], ids);
-                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * wide * 2);
+                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.tail_at, seq.tail.ptr, ple_tail_n * o.e.heads.wide() * 2);
                 w.* = .{ .seq = seq, .ids = ids, .keep = if (keeps) &d.keep else null, .streams = if (o.taps != null) 0 else d.streams.ptr, .logits = d.logits.ptr };
             }
             try o.e.windowsHead(Tri, o.tri, wins, out, o.taps, picks, do_pick, topk_k, download_topk);
             var row0: usize = 0;
             for (ds, idss, wins) |d, ids, w| {
                 const keeps = w.keep != null;
-                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * wide * 2, ids.len * wide * 2);
+                if (keeps and !fuse_ple) try copyAsync(o.stream(), d.saved.ptr + d.layout.nrow_at, o.e.batch_s.?.ple_nrow + row0 * o.e.heads.wide() * 2, ids.len * o.e.heads.wide() * 2);
                 d.open = keeps;
                 row0 += ids.len;
             }

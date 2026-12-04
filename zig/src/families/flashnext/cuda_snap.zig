@@ -23,8 +23,8 @@ fn kvRow(h: Heads) usize {
 }
 
 /// A state's shape for its disk image (cuda_disk.zig, one rank, the whole layer): layer counts and bytes a row.
-pub fn shape() struct { linear: usize, attn: usize, conv: usize, state: usize, kv_row: u32, index_row: u32, ratio: u32, tail: usize } {
-    return .{ .linear = wt.linear_n, .attn = wt.attn_n, .conv = sizes.convBytes(.full), .state = sizes.stateBytes(.full), .kv_row = @intCast(kvRow(.full)), .index_row = index_row, .ratio = wt.index_ratio, .tail = tail_bytes };
+pub fn shape(h: Heads) struct { linear: usize, attn: usize, conv: usize, state: usize, kv_row: u32, index_row: u32, ratio: u32, tail: usize } {
+    return .{ .linear = h.linearLayers(), .attn = h.fullLayers(), .conv = sizes.convBytes(h), .state = sizes.stateBytes(h), .kv_row = @intCast(kvRow(h)), .index_row = index_row, .ratio = wt.index_ratio, .tail = wt.ple_tail_n * h.wide() * 2 };
 }
 
 /// One attention cache's first `at` key, value and indexer-key rows at heads `h`, and the pooled blocks they complete.
@@ -34,7 +34,7 @@ fn attnBytes(at: usize, h: Heads) usize {
 
 /// Device bytes a state at the model's heads `h` after `at` tokens takes: fixed DeltaNet pieces, attention by token.
 pub fn bytes(at: usize, head: bool, h: Heads) usize {
-    const own = wt.linear_n * (sizes.convBytes(h) + sizes.stateBytes(h)) + wt.attn_n * attnBytes(at, h) + tail_bytes;
+    const own = h.linearLayers() * (sizes.convBytes(h) + sizes.stateBytes(h)) + h.fullLayers() * attnBytes(at, h) + wt.ple_tail_n * h.wide() * 2;
     return own + if (head) attnBytes(at, head_heads) else 0;
 }
 
@@ -103,10 +103,10 @@ pub const Piece = struct { layers: usize, n: usize, row: usize = 0, per: usize =
 /// `move`'s pieces in order at `at` and the model's heads `h` (the disk image's at full): DeltaNet, attention, tail.
 pub fn order(at: usize, head: bool, h: Heads) struct { p: [11]Piece, len: usize } {
     var o: [11]Piece = undefined;
-    o[0] = .{ .layers = wt.linear_n, .n = sizes.convBytes(h) };
-    o[1] = .{ .layers = wt.linear_n, .n = sizes.stateBytes(h) };
-    o[2..6].* = attnOrder(wt.attn_n, at, h);
-    o[6] = .{ .layers = 1, .n = tail_bytes };
+    o[0] = .{ .layers = h.linearLayers(), .n = sizes.convBytes(h) };
+    o[1] = .{ .layers = h.linearLayers(), .n = sizes.stateBytes(h) };
+    o[2..6].* = attnOrder(h.fullLayers(), at, h);
+    o[6] = .{ .layers = 1, .n = wt.ple_tail_n * h.wide() * 2 };
     if (head) o[7..11].* = attnOrder(1, at, head_heads);
     return .{ .p = o, .len = if (head) 11 else 7 };
 }
@@ -281,7 +281,7 @@ test "--kv-cache fp8: a state's keys and values take 544 bytes a position and la
     try std.testing.expectEqual(@as(usize, 12 * (2 * 544 + 128 * 2)), bytes(1, false, .full) - bytes(0, false, .full));
     try std.testing.expectEqual(@as(usize, 13 * (2 * 544 + 128 * 2)), bytes(1, true, .full) - bytes(0, true, .full));
     // the disk image's key and value rows follow the format
-    try std.testing.expectEqual(@as(u32, 544), shape().kv_row);
+    try std.testing.expectEqual(@as(u32, 544), shape(.full).kv_row);
     try std.testing.expectEqual(@as(usize, 544), order(1, false, .full).p[2].row);
 }
 

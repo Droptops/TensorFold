@@ -372,32 +372,7 @@ fn qwen4Config(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !bool {
     const tag = parsed.value.object.get("model_type") orelse return false;
     if (tag != .string or !std.mem.eql(u8, tag.string, "qwen4_moe")) return false;
     const config = @import("cuda_config.zig").textOf(parsed.value.object);
-    const g = roles.qwen4_moe;
-    const fields = .{
-        .{ "num_hidden_layers", qwen_profile.layers },    .{ "num_experts", qwen_profile.experts },
-        .{ "moe_intermediate_size", qwen_profile.width }, .{ "hidden_size", qwen_profile.hidden },
-        .{ "full_attention_interval", 4 },                .{ "num_experts_per_tok", 8 },
-        .{ "shared_expert_intermediate_size", g.shared }, .{ "vocab_size", g.vocab },
-        .{ "num_attention_heads", g.q_heads },            .{ "num_key_value_heads", g.kv_heads },
-        .{ "head_dim", g.head_dim },                      .{ "indexer_n_heads", g.index_heads },
-        .{ "indexer_kv_heads", g.index_kv_heads },        .{ "indexer_head_dim", g.index_dim },
-        .{ "linear_key_head_dim", g.key_dim },            .{ "linear_value_head_dim", g.value_dim },
-        .{ "linear_num_key_heads", g.key_heads },         .{ "linear_num_value_heads", g.value_heads },
-        .{ "hc_count", g.streams },                       .{ "hc_lowrank", g.low },
-    };
-    inline for (fields) |field| {
-        const value = config.get(field[0]) orelse return error.UnsupportedCheckpoint;
-        if (value != .integer or value.integer != field[1]) return error.UnsupportedCheckpoint;
-    }
-    const types = config.get("layer_types") orelse return error.UnsupportedCheckpoint;
-    if (types != .array or types.array.items.len != qwen_profile.layers) return error.UnsupportedCheckpoint;
-    for (types.array.items, 0..) |v, i| {
-        if (v != .string or !std.mem.eql(u8, v.string, if (wt.linearLayer(i)) "linear_attention" else "full_attention"))
-            return error.UnsupportedCheckpoint;
-    }
-    const ple_ids = config.get("ple_layer_ids") orelse return error.UnsupportedCheckpoint;
-    if (ple_ids != .array or ple_ids.array.items.len != 1 or ple_ids.array.items[0] != .integer or ple_ids.array.items[0].integer != wt.ple_layer + 1)
-        return error.UnsupportedCheckpoint;
+    try @import("cuda_config.zig").checkQwen4(config);
     return true;
 }
 

@@ -113,6 +113,7 @@ fn currentSmCount(d: *const cuda.Driver) !c_int {
 }
 
 pub const Kernels = struct {
+    full_heads: Heads = .full,
     forms: Forms = .{},
     qmm: cuda.Module,
     experts: cuda.Module,
@@ -169,11 +170,18 @@ pub const Kernels = struct {
     fitq: ?*@import("cuda_fitq_proj.zig").Kit = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
+        return loadForHeads(d, .full);
+    }
+
+    pub fn loadForHeads(d: *const cuda.Driver, heads: Heads) !Kernels {
+        const qwen = heads.eql(.qwen4_moe);
+        if (!qwen and !heads.eql(.full) and !heads.eql(.half)) return error.RowShape;
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         const tile_index = @import("sys").environment.read(usize, "TF_FLASHNEXT_PROMPT_EXPERT_TILE", 0) catch return error.BadPromptExpertTile;
         const tile_mode: cuda.experts_tile.Mode = @fromBackingInt(@intCast(tile_index));
         var k: Kernels = undefined;
         k.forms = Forms.resolve();
+        k.full_heads = if (qwen) .qwen4_moe else .full;
         k.tfq3 = null;
         k.expert_tile = null;
         k.fitq = null;
@@ -183,7 +191,7 @@ pub const Kernels = struct {
         errdefer k.experts.unload();
         k.rows = try cuda.Module.load(d, cuda.kernels.experts_rows);
         errdefer k.rows.unload();
-        k.batch = try cuda.Module.load(d, cuda.kernels.flashnext_batch);
+        k.batch = try cuda.Module.load(d, if (qwen) cuda.kernels.qwen4_moe_batch else cuda.kernels.flashnext_batch);
         errdefer k.batch.unload();
         k.lane = try k.qmm.function(cubin_qmm);
         try k.lane.allowDynamicShared(qmm_smem);
@@ -240,8 +248,8 @@ pub const Kernels = struct {
 
     /// The DeltaNet kernels for a layer's heads `h`: the full set, or the `_h8` twins for half; any other is refused.
     pub fn gdnSet(k: *const Kernels, h: Heads) error{RowShape}!*const Gdn {
-        if (h.eql(.full)) return &k.gdn;
-        if (h.eql(.half)) return &k.gdn_h8;
+        if (h.eql(k.full_heads)) return &k.gdn;
+        if (k.full_heads.eql(.full) and h.eql(.half)) return &k.gdn_h8;
         return error.RowShape;
     }
 
@@ -281,6 +289,7 @@ test "a split layer's DeltaNet launches, the rollback replay's front and chain a
     }
     var driver: cuda.Driver = undefined;
     var k: Kernels = undefined;
+    k.full_heads = .full;
     inline for (names, 0..) |field, i| {
         @field(k.gdn, field) = .{ .d = &driver, .handle = @ptrFromInt(0x100 + i) };
         @field(k.gdn_h8, field) = .{ .d = &driver, .handle = @ptrFromInt(0x200 + i) };

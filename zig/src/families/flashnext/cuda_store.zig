@@ -77,6 +77,7 @@ pub const Store = struct {
     why: ?*core.fitq.Why = null,
     /// A FITQ load that leaves the file in the page cache (the next process to read it finds it in memory): set before
     keep_cache: bool = false,
+    qwen4_config: bool = false,
 
     /// `dir`'s weights: model.fitq if present (all FITQ checks run here), else the safetensors index; partials refused.
     pub fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Store {
@@ -125,6 +126,12 @@ pub const Store = struct {
             .fitq => |*ck| ck.target,
             .index => null,
         };
+    }
+
+    pub fn isQwen4Moe(self: *const Store) bool {
+        if (self.qwen4_config) return true;
+        const identity = self.target() orelse return false;
+        return std.mem.eql(u8, identity.modelType() orelse "", "qwen4_moe");
     }
 
     /// The FITQ file as its readers see it (null for safetensors): the n-gram table borrows it for the store's life.

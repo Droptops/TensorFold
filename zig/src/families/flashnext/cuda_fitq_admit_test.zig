@@ -269,3 +269,38 @@ test "FITQ admission dry run: Qwen4 target geometry selects 256 experts for both
     try t.expectEqual(@as(usize, 10), result.admitted);
     try t.expectEqual(@as(usize, 0), result.skipped + result.refused);
 }
+
+test "FITQ admission dry run: Qwen4 refuses a Flash Next value-head count or nonhybrid MTP" {
+    const cfg = @import("cuda_config.zig");
+    const raw = @embedFile("fixtures/qwen4_moe.json");
+    const good = try std.json.parseFromSlice(std.json.Value, t.allocator, raw, .{});
+    defer good.deinit();
+    try t.expect(cfg.select(good.value.object, true).field == null);
+    try t.expectEqual(@import("cuda_widths.zig").qwen4_moe, cfg.widthsOf(cfg.textOf(good.value.object)).widths);
+    for ([_][2][]const u8{
+        .{ "\"linear_num_value_heads\": 32", "\"linear_num_value_heads\": 48" },
+        .{ "\"hybrid\": true", "\"hybrid\": false" },
+    }) |change| {
+        const bad = try std.mem.replaceOwned(u8, t.allocator, raw, change[0], change[1]);
+        defer t.allocator.free(bad);
+        const parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, bad, .{});
+        defer parsed.deinit();
+        try t.expectError(error.UnsupportedCheckpoint, cfg.checkQwen4(cfg.textOf(parsed.value.object)));
+    }
+}
+
+test "FITQ admission dry run: Qwen4 GDN dispatch and QSA pitches agree with its stitched projections" {
+    const Heads = @import("cuda_heads.zig").Heads;
+    const kernels = @import("cuda_batch_kernels.zig");
+    var k: kernels.Kernels = undefined;
+    k.full_heads = .qwen4_moe;
+    try t.expect((try k.gdnSet(.qwen4_moe)) == &k.gdn);
+    try t.expectError(error.RowShape, k.gdnSet(.full));
+    try t.expectError(error.RowShape, k.gdnSet(.half));
+    const h = Heads.qwen4_moe;
+    try t.expectEqual(@as(usize, 8192), h.convDim());
+    try t.expectEqual(@as(usize, 12352), h.projWidth());
+    try t.expectEqual(@as(usize, 4096), h.valueDim());
+    try t.expectEqual(@as(usize, 9856), h.projN());
+    try t.expectEqual(@as(usize, 9), @import("cuda_widths.zig").qwen4_moe.slots());
+}

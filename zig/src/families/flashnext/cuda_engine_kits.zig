@@ -10,6 +10,13 @@ pub fn open(e: anytype, world: usize) !bool {
     errdefer e.ngram.deinit();
     e.fitq = try fitq_proj.Kit.init(e.gpa, e.driver, e.stream.*);
     errdefer fitq_proj.Kit.deinit(e.fitq.?, e.gpa);
+    if (e.store.isQwen4Moe()) {
+        const experts = &e.fitq.?.experts;
+        experts.slots = @intCast(@import("cuda_widths.zig").qwen4_moe.slots());
+        experts.count = 256;
+        experts.width = 512;
+        experts.hidden = @import("fitq_roles.zig").qwen4_moe.hidden;
+    }
     e.fitq.?.up.pipe.source = .{ .base = v.memory.ptr, .len = v.memory.len, .fd = v.file.handle };
     if (try @import("cuda_load_ahead.zig").digestOn()) try e.fitq.?.up.trackWrites();
     return true;

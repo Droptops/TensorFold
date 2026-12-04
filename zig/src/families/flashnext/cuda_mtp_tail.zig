@@ -8,9 +8,9 @@ const mtp = @import("cuda_mtp.zig");
 const draw = @import("cuda_mtp_draw.zig");
 const graph_tail = @import("cuda_graph_tail.zig");
 
-const wide = wt.wide;
+
 const vocab = wt.vocab;
-const ple_tail_n: usize = 3;
+const ple_tail_n = wt.ple_tail_n;
 const Draft = mtp.Draft;
 
 fn copyAsync(stream: cuda.Stream, dst: u64, src: u64, n: usize) !void {
@@ -20,6 +20,7 @@ fn copyAsync(stream: cuda.Stream, dst: u64, src: u64, n: usize) !void {
 /// Tail work only on one GPU; rank-side Ops has no head, so its eager pass and draw keep their own reductions.
 pub fn verifyTail(o: anytype, seq: *prompt.Seq, d: *Draft, ids: []const u32, hooks: batch.Hooks, keeps: bool) !void {
     const n = ids.len;
+    const wide = seq.heads.wide();
     const ahead = d.best_ahead;
     d.best_ahead = false;
     d.best_queued = false;
@@ -86,6 +87,7 @@ test "graph tail: a rank keeps eager copies and its draw's row best with the swi
     d.layout.nrow_at = 0x80;
     d.best_ahead = true;
     var seq: prompt.Seq = undefined;
+    seq.heads = .full;
     seq.tail = .{ .d = &driver, .ptr = 0x6000, .len = 0 };
     const st: cuda.Stream = .{ .d = &driver, .handle = null };
     const scratch: Scratch = .{ .ple_nrow = 0x8800 };

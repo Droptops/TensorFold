@@ -37,6 +37,10 @@ extern "C" __global__ void fn_shift_window(__nv_bfloat16* __restrict__ win, cons
 
 // ---- the DeltaNet chain over a chunk: flashnext_gdn.cu's chain cut into front, rows and norm, with its bits ----
 
+#ifndef FN_GDN_VALUE_HEADS
+#define FN_GDN_VALUE_HEADS 48
+#endif
+
 namespace fn_gdn {
 constexpr int DK = 128, DV = 128, TAPS = 4;
 // A layer's key and value heads (all 16 and 48, or one rank's 8 and 24): its conv channels and projection row width.
@@ -46,7 +50,7 @@ template <int NK, int NV> struct G {
 };
 
 // The whole layer's heads, for the pending-row kernels that have no _h8 twin (a template's own NK, NV hide these).
-constexpr int NK = 16, NV = 48;
+constexpr int NK = 16, NV = FN_GDN_VALUE_HEADS;
 
 static __device__ __forceinline__ float bf(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
 
@@ -124,7 +128,7 @@ extern "C" __global__ void __launch_bounds__(256) fn_gdn_front(
         const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ cs, const __nv_bfloat16* __restrict__ cw,
         const float* __restrict__ a_log, const float* __restrict__ dt_bias, float* __restrict__ qn,
         float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb) {
-    gdn_front<16, 48, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
+    gdn_front<16, FN_GDN_VALUE_HEADS, false>(P, cs, cw, a_log, dt_bias, qn, kn, v, gb, nullptr, 1);
 }
 
 // fn_gdn_front (whole heads) with the window's k, v and gates into the log after its pending rows (q as there).
@@ -160,13 +164,13 @@ static __device__ __forceinline__ void gdn_rows(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
         const float* __restrict__ gb, float* state, int rows, float* __restrict__ ys_out) {
-    gdn_rows<16, 48>(qn, kn, v, gb, state, state, rows, ys_out);
+    gdn_rows<16, FN_GDN_VALUE_HEADS>(qn, kn, v, gb, state, state, rows, ys_out);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_rows_to(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,
         const float* __restrict__ gb, const float* state_in, float* state_out, int rows, float* __restrict__ ys_out) {
-    gdn_rows<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
+    gdn_rows<16, FN_GDN_VALUE_HEADS>(qn, kn, v, gb, state_in, state_out, rows, ys_out);
 }
 
 // A window's chain after its stream's pending rows: those first (state only), then its rows read out; fn_gdn_rows'
@@ -258,7 +262,7 @@ static __device__ __forceinline__ void gdn_norm(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs) {
-    gdn_norm<16, 48>(ys_in, P, norm_w, eps, out, xs);
+    gdn_norm<16, FN_GDN_VALUE_HEADS>(ys_in, P, norm_w, eps, out, xs);
 }
 
 // fn_gdn_norm on one rank's 24 value heads (z read from its 8,240-wide projection rows).
@@ -298,7 +302,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_shift(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, __nv_bfloat16* win, __nv_bfloat16* keep_proj,
         __nv_bfloat16* keep_hist) {
-    gdn_norm<16, 48>(ys_in, P, norm_w, eps, out, xs);
+    gdn_norm<16, FN_GDN_VALUE_HEADS>(ys_in, P, norm_w, eps, out, xs);
     const int i = (blockIdx.x * gridDim.y + blockIdx.y) * blockDim.x + threadIdx.x;
     const int nthr = gridDim.x * gridDim.y * blockDim.x, rows = gridDim.x;
     for (int c = i; c < fn_wstep::C; c += nthr) fn_wstep::channel(c, win, P, rows, keep_hist);
@@ -335,7 +339,7 @@ __device__ __forceinline__ void gdn_lanes_norm_body(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes t) {
-    gdn_lanes_norm_body<16, 48>(ys_in, P, norm_w, eps, out, xs, t);
+    gdn_lanes_norm_body<16, FN_GDN_VALUE_HEADS>(ys_in, P, norm_w, eps, out, xs, t);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_h8(
@@ -347,7 +351,7 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_h8(
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
         float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes* t) {
-    gdn_lanes_norm_body<16, 48>(ys_in, P, norm_w, eps, out, xs, *t);
+    gdn_lanes_norm_body<16, FN_GDN_VALUE_HEADS>(ys_in, P, norm_w, eps, out, xs, *t);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p_h8(

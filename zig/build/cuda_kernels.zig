@@ -65,6 +65,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "flashnext_train", .flags = &.{"-O3"} },
     .{ .name = "flashnext_gdn", .flags = &.{ "-O3", "--fmad=false" } }, // qwen4_exp/cuda/gdn.cu chain, one row
     .{ .name = "flashnext_batch", .flags = &.{ "-O3", "--fmad=false" } }, // ours: Flash Next's batched prompt pass glue
+    .{ .name = "qwen4_moe_batch", .src = "flashnext_batch", .flags = &.{ "-O3", "--fmad=false", "-DFN_GDN_VALUE_HEADS=32" } },
     .{ .name = "flashnext_mtp", .flags = &.{"-O3"} }, // ours: Flash Next's MTP drafts, a row's best score and log-sum-exp
     .{ .name = "qmm", .flags = &.{"-O3"} }, // cuda/kernels/qmm.py lane matmul, groups of 32
     .{ .name = "experts_rows", .flags = &.{"-O3"} }, // experts.cu's decode sums over a window or prompt chunk's rows
@@ -210,6 +211,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "glm_mm", .flags = &.{"-O3"} }, // ours: GLM's bf16 linears on tensor cores, weights tiled at load, row-stable
     .{ .name = "glm_dflash", .flags = &.{"-O3"} }, // the DFlash2 block drafter
     .{ .name = "flashnext_dflash", .src = "glm_dflash", .flags = &.{ "-O3", "-DDF_D=2560" } }, // Flash-Next DFlash2 drafter
+    .{ .name = "qwen4_moe_dflash", .src = "glm_dflash", .flags = &.{ "-O3", "-DDF_D=2048", "-DDF_CAUSAL_8_TO_1" } },
     .{ .name = "torch_argmax", .src = "torch_ops/argmax", .flags = torch_ops },
     .{ .name = "torch_topk", .src = "torch_ops/topk", .flags = torch_ops },
     .{ .name = "torch_pointwise", .src = "torch_ops/pointwise", .flags = torch_ops },

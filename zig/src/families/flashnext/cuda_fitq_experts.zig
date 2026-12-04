@@ -9,6 +9,10 @@ const moe = cuda.fitq.moe;
 
 /// Every layer's launches: the A8 kernels (the dense lane's), the experts' kernels and one scratch up to `cap` rows.
 pub const Kit = struct {
+    slots: u32 = wt.slots,
+    count: u32 = wt.experts_n,
+    width: u32 = wt.moe_w,
+    hidden: u32 = wt.dims,
     fq: *const cuda.fitq.Kernels,
     experts: moe.Experts,
     /// prepare()'s scratch: none until the pass knows its rows
@@ -20,7 +24,7 @@ pub const Kit = struct {
 
     /// The scratch for calls up to `cap` rows, allocated again (outside any graph: a captured call holds the last one).
     pub fn prepare(k: *Kit, d: *const cuda.Driver, cap: usize) !void {
-        const w = try moe.Work.init(d, @intCast(cap), wt.slots, wt.experts_n, wt.moe_w, wt.dims);
+        const w = try moe.Work.init(d, @intCast(cap), k.slots, k.count, k.width, k.hidden);
         if (k.work) |*old| old.free();
         k.work = w;
     }
@@ -116,13 +120,15 @@ pub fn load(gpa: std.mem.Allocator, u: *fm.Uploads, kit: *const Kit, store: anyt
 
 /// moe_native's value for a FITQ layer: the rank's routed experts (format .fitq; at two ranks every second id, picked
 pub fn native(gpa: std.mem.Allocator, d: *const cuda.Driver, u: *fm.Uploads, kit: *const Kit, store: anytype, prefix: []const u8, world: usize, rank: usize, shared: [3]wt.Q4, part: @import("cuda_shared_plan.zig").Part) !mixed.Owned {
-    const own = Owned.of(wt.experts_n, world, rank) catch return refuse(prefix, "--tp {d} rank {d}: {d} experts do not split evenly", .{ world, rank, wt.experts_n });
+    if (world != 1 and world != 2) return refuse(prefix, "unsupported --tp {d}", .{world});
+    const own = Owned.of(kit.count, world, rank) catch return refuse(prefix, "--tp {d} rank {d}: {d} experts do not split evenly", .{ world, rank, kit.count });
     const none: cuda.DeviceBuffer = .{ .d = d, .ptr = 0, .len = 0, .borrowed = true };
-    const layer = try load(gpa, u, kit, store, prefix, wt.experts_n, wt.moe_w, wt.dims, own);
+    const layer = try load(gpa, u, kit, store, prefix, kit.count, kit.width, kit.hidden, own);
     return .{
-        .experts = .{ .up = none, .down = none, .up_scale = none, .down_scale = none, .width = wt.moe_w, .dims = wt.dims, .count = own.count, .first = own.first, .stride = own.stride, .format = .fitq },
+        .experts = .{ .up = none, .down = none, .up_scale = none, .down_scale = none, .width = kit.width, .dims = kit.hidden, .count = own.count, .first = own.first, .stride = own.stride, .format = .fitq },
         .shared = shared,
         .shared_part = part,
+        .shared_width = kit.width,
         .rank = rank,
         .world = world,
         .fitq = layer,
@@ -132,25 +138,25 @@ pub fn native(gpa: std.mem.Allocator, d: *const cuda.Driver, u: *fm.Uploads, kit
 /// moeBlockKeep's FITQ layer: `n` rows of x routed at smem-capped tileFor (16 decode, 64/128/256 prompt).
 pub fn run(s: cuda.Stream, router: cuda.grouped.Router, l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64, xin_ready: bool) !void {
     const lay = l.owned.layer;
-    const t = moe.capTileForSmem(moe.tileFor(lay, n, wt.slots), l.kit.fq.smem_optin);
-    if (!moe.plansItself(lay, n, wt.slots)) try router.route(s, picks, n * wt.slots, lay.experts + 1, t, plan);
-    var c = call(x, n, picks, plan, y);
+    const t = moe.capTileForSmem(moe.tileFor(lay, n, l.kit.slots), l.kit.fq.smem_optin);
+    if (!moe.plansItself(lay, n, l.kit.slots)) try router.route(s, picks, n * l.kit.slots, lay.experts + 1, t, plan);
+    var c = call(l, x, n, picks, plan, y);
     c.xin_ready = xin_ready;
     try l.kit.experts.run(l.kit.fq, s, lay, try work(l), c);
 }
 
 /// Whether run() makes this call's token rows with a launch of its own (every call but a fed one, whose gate_up makes
 pub fn producesInput(l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64) !bool {
-    return moe.Experts.producesInput(l.owned.layer, try work(l), call(x, n, picks, plan, y));
+    return moe.Experts.producesInput(l.owned.layer, try work(l), call(l, x, n, picks, plan, y));
 }
 
 /// run()'s token-row producer on `s` (the same launch: it reads x alone, no plan or picks), for run() with xin_ready
 pub fn produceEarly(s: cuda.Stream, l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64) !void {
-    try moe.Experts.produceInput(l.kit.fq, s, l.owned.layer, try work(l), call(x, n, picks, plan, y));
+    try moe.Experts.produceInput(l.kit.fq, s, l.owned.layer, try work(l), call(l, x, n, picks, plan, y));
 }
 
-fn call(x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64) moe.Call {
-    return .{ .x = x, .ldx = wt.dims, .rows = @intCast(n), .topk = wt.slots - 1, .picks = picks, .plan = plan, .y = y, .ldy = wt.dims };
+fn call(l: *const Layer, x: u64, n: usize, picks: u64, plan: cuda.grouped.Plan, y: u64) moe.Call {
+    return .{ .x = x, .ldx = l.owned.layer.dims, .rows = @intCast(n), .topk = l.kit.slots - 1, .picks = picks, .plan = plan, .y = y, .ldy = l.owned.layer.dims };
 }
 
 fn work(l: *const Layer) !*const moe.Work {

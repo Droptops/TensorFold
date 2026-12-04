@@ -110,6 +110,7 @@ const Rig = struct {
         r.k.native_lane.clusters = false;
         r.k.native_lane.prompt = null;
         r.s = undefined;
+        r.s.hidden = dims;
         r.s.cap = 256;
         r.s.slots = wt.slots;
         r.s.part = part_at;
@@ -280,6 +281,7 @@ test "shared expert composition keeps whole direct slots and split full-K output
     for ([_]bool{ false, true }) |split| for ([_]usize{ 1, 64, 512 }) |n| for (0..2) |rank| {
         r.c.rank = rank;
         var native: @import("cuda_mixed_experts.zig").Owned = undefined;
+        native.experts.dims = dims;
         native.rank = rank;
         native.split_shared = split;
         native.shared_width = wt.moe_w;
@@ -336,6 +338,7 @@ test "shared expert composition keeps whole direct slots and split full-K output
     // a down weight the strided launch cannot address keeps the contiguous product and the scatter, without an error
     r.c.rank = 0;
     var native: @import("cuda_mixed_experts.zig").Owned = undefined;
+    native.experts.dims = dims;
     native.rank = 0;
     native.split_shared = false;
     native.shared_width = wt.moe_w;

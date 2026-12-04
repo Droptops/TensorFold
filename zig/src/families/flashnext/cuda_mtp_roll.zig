@@ -22,16 +22,16 @@ pub fn lateRoll(o: anytype, seq: *prompt.Seq, d: *Draft, keep: usize) !void {
     for (o.e.layers[0..o.e.n_layers], 0..) |*lw, layer| {
         if (!lw.linear) continue;
         const lk = d.keep.layers[layer];
-        t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(gdn.proj_width), .taps = @intCast(gdn.taps - 1), .c = @intCast(gdn.conv_dim) };
+        t.j[n] = .{ .win = seq.conv[n].ptr, .hist = lk.hist, .rows = lk.proj, .stride = @intCast(seq.heads.projWidth()), .taps = @intCast(gdn.taps - 1), .c = @intCast(seq.heads.convDim()) };
         n += 1;
     }
-    t.j[n] = .{ .win = seq.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(wt.wide), .taps = @intCast(wt.ple_tail_n), .c = @intCast(wt.wide) };
+    t.j[n] = .{ .win = seq.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(seq.heads.wide()), .taps = @intCast(wt.ple_tail_n), .c = @intCast(seq.heads.wide()) };
     n += 1;
     t.n = @intCast(n);
     var a: cuda.Args = .{};
     a.add(t);
     a.add(cint(keep));
-    const widest = @max(gdn.conv_dim, wt.wide);
+    const widest = @max(seq.heads.convDim(), seq.heads.wide());
     try cuda.launch.launch(o.e.batch_k.late_roll, .{ .grid = .{ .x = @intCast((widest + 255) / 256), .y = @intCast(n) }, .block = .{ .x = 256 } }, o.e.stream.*, &a);
 }
 
@@ -47,8 +47,8 @@ const Replay = struct {
     pub fn run(r: @This()) !void {
         const k = &r.e.batch_k;
         const rs = r.s;
-        try copyAsync(r.st, r.seq.tail.ptr, r.d.saved.ptr + r.d.layout.tail_at, wt.ple_tail_n * wt.wide * 2);
-        try shift(k, r.st, r.seq.tail.ptr, r.d.saved.ptr + r.d.layout.nrow_at, wt.wide, r.keep, wt.ple_tail_n, wt.wide);
+        try copyAsync(r.st, r.seq.tail.ptr, r.d.saved.ptr + r.d.layout.tail_at, wt.ple_tail_n * r.seq.heads.wide() * 2);
+        try shift(k, r.st, r.seq.tail.ptr, r.d.saved.ptr + r.d.layout.nrow_at, r.seq.heads.wide(), r.keep, wt.ple_tail_n, r.seq.heads.wide());
         var li: usize = 0;
         for (r.e.layers[0..r.e.n_layers], 0..) |*lw, layer| {
             if (!lw.linear) continue;
@@ -111,13 +111,13 @@ const StagedReplay = struct {
             a.add(tab_ptr);
             try cuda.launch.launch(g.lanes_chain_p, .{ .grid = .{ .x = r.heads.nv, .y = gdn.dv / 16, .z = nl }, .block = .{ .x = 128 } }, r.st, &a);
         }
-        const max_words: usize = @max(r.heads.convDim(), wt.wide) * 2 / 16;
+        const max_words: usize = @max(r.heads.convDim(), r.heads.wide()) * 2 / 16;
         var w: cuda.Args = .{};
         w.add(r.s.gdn_lanes_tab);
         w.add(cint(r.n_linear));
         w.add(r.s.gdn_lanes_tab + gdn_lanes.ple_off);
         w.add(cint(wt.ple_tail_n));
-        w.add(cint(wt.wide));
+        w.add(cint(r.heads.wide()));
         try cuda.launch.launch(g.lanes_roll_p, .{ .grid = .{ .x = @intCast((max_words + 255) / 256), .y = @intCast(r.n_linear + 1), .z = nl }, .block = .{ .x = 256 } }, r.st, &w);
     }
 };
@@ -270,9 +270,10 @@ pub fn replayMany(e: anytype, s: anytype, seqs: anytype, ds: anytype, keeps: []c
         try cuda.launch.launch(g.lanes_chain, .{ .grid = .{ .x = h.nv, .y = gdn.dv / 16, .z = @intCast(n) }, .block = .{ .x = 128 } }, st, &a);
     }
     // the windows and tails move on once every lane's front has read its saved window
-    const widest_c = @max(convs, wt.wide);
+    const wide = e.layers[0].heads.wide();
+    const widest_c = @max(convs, wide);
     for (seqs, ds, keeps, jobs[0..n]) |q, d, c, *t| {
-        t.j[rolled] = .{ .win = q.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(wt.wide), .taps = @intCast(wt.ple_tail_n), .c = @intCast(wt.wide) };
+        t.j[rolled] = .{ .win = q.tail.ptr, .hist = d.saved.ptr + d.layout.tail_at, .rows = d.saved.ptr + d.layout.nrow_at, .stride = @intCast(wide), .taps = @intCast(wt.ple_tail_n), .c = @intCast(wide) };
         t.n = @intCast(rolled + 1);
         var a: cuda.Args = .{};
         a.add(t.*);

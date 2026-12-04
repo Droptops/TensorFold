@@ -17,21 +17,24 @@ pub fn slot(j: usize) ?i32 {
 
 /// Where a pass's taps go: rows [R][5 * dims] bf16 at `out`, through flashnext_dflash's df_tap.
 pub const Taps = struct {
+    config: @import("dflash2_config.zig").Config = .{},
     f: cuda.Function,
     out: u64,
     skip: usize = 0,
 
     /// After layer `j` is written back (nothing off the tapped layers): rows [skip..n) of `h` ([rows][wide]).
     pub fn at(t: Taps, s: cuda.Stream, j: usize, h: u64, n: usize) !void {
-        const k = slot(j) orelse return;
+        const k: i32 = for (t.config.target_layer_ids, 0..) |layer, i| {
+            if (layer == j) break @intCast(i);
+        } else return;
         if (n <= t.skip) return;
         const rows = n - t.skip;
         var a: cuda.Args = .{};
-        a.add(h + t.skip * wt.wide * 2);
+        a.add(h + t.skip * wt.streams * t.config.hidden * 2);
         a.add(t.out);
         a.add(k);
         a.add(@as(i32, 0)); // the mean of the 4 streams (df_tap's mode 0)
-        try cuda.launch.launch(t.f, .{ .grid = .{ .x = @intCast(rows), .y = (wt.dims + 1023) / 1024 }, .block = .{ .x = 256 } }, s, &a);
+        try cuda.launch.launch(t.f, .{ .grid = .{ .x = @intCast(rows), .y = (t.config.hidden + 1023) / 1024 }, .block = .{ .x = 256 } }, s, &a);
     }
 };
 

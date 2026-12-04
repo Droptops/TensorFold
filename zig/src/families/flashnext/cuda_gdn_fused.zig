@@ -37,8 +37,8 @@ pub fn launch(f: cuda.Function, stream: cuda.Stream, in: In, rows: usize, out: u
     a.add(eps);
     for ([_]u64{ out, xs, 0 }) |v| a.add(v); // no fp32 readouts kept
     // the marks run with whole heads only: a rank's half set (fn_gdn_fused_h8) takes none
-    std.debug.assert(in.heads.nv == gdn.nv or (in.cuts[0].row == 0 and in.cuts[1].row == 0));
-    if (in.heads.nv == gdn.nv) for (in.cuts) |c| {
+    std.debug.assert(!in.heads.eql(.half) or (in.cuts[0].row == 0 and in.cuts[1].row == 0));
+    if (!in.heads.eql(.half)) for (in.cuts) |c| {
         a.add(@as(c_int, @intCast(c.row)));
         a.add(c.state);
     };

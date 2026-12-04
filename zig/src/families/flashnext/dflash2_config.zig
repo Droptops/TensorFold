@@ -27,6 +27,26 @@ pub const Config = struct {
     target_layer_ids: [5]u32 = taps,
     causal: bool = false,
 
+    pub fn queryWidth(c: Config) usize {
+        return c.heads * c.head_dim;
+    }
+
+    pub fn kvWidth(c: Config) usize {
+        return c.kv_heads * c.head_dim;
+    }
+
+    pub fn fusedWidth(c: Config) usize {
+        return c.queryWidth() + 2 * c.kvWidth();
+    }
+
+    pub fn convWidth(c: Config) usize {
+        return 2 * c.conv * (c.hidden / c.group);
+    }
+
+    pub fn tapBytes(c: Config) usize {
+        return c.tapWidth() * @sizeOf(u16);
+    }
+
     /// A row of taps: the five layers' hidden rows side by side.
     pub fn tapWidth(c: Config) u32 {
         return @as(u32, taps.len) * c.hidden;

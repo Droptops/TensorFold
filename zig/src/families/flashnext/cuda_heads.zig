@@ -12,11 +12,29 @@ pub const Heads = struct {
 
     /// The checkpoint's whole layer: what one rank holds today, and the MTP head always.
     pub const full: Heads = .{ .nk = 16, .nv = 48, .q = 24, .kv = 2 };
+    const moe = @import("fitq_roles.zig").qwen4_moe;
+    pub const qwen4_moe: Heads = .{ .nk = moe.key_heads, .nv = moe.value_heads, .q = moe.q_heads, .kv = moe.kv_heads };
     /// One rank's half under the head split: key and value heads halved (1:3 kept), one KV head and its 12 queries.
     pub const half: Heads = .{ .nk = 8, .nv = 24, .q = 12, .kv = 1 };
 
     pub fn eql(a: Heads, b: Heads) bool {
         return a.nk == b.nk and a.nv == b.nv and a.q == b.q and a.kv == b.kv;
+    }
+
+    pub fn hidden(h: Heads) usize {
+        return if (h.eql(.qwen4_moe)) moe.hidden else wt.dims;
+    }
+
+    pub fn wide(h: Heads) usize {
+        return h.hidden() * wt.streams;
+    }
+
+    pub fn fullLayers(h: Heads) usize {
+        return if (h.eql(.qwen4_moe)) 10 else wt.attn_n;
+    }
+
+    pub fn linearLayers(h: Heads) usize {
+        return 3 * h.fullLayers();
     }
 
     /// The DeltaNet conv channels: q and k of every key head, v of every value head.

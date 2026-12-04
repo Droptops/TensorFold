@@ -7,14 +7,14 @@ const df = @import("dflash.zig");
 pub const CopySpan = struct { dst_row: usize, taps: u64, n: usize };
 
 /// Coalesce adjacent context runs whose source tap addresses are contiguous into minimal DtoD copy spans.
-pub fn coalesceRuns(runs: []const df.Run, out: *[df.MAX_S]CopySpan) []const CopySpan {
+pub fn coalesceRuns(tap_bytes: usize, runs: []const df.Run, out: *[df.MAX_S]CopySpan) []const CopySpan {
     var count: usize = 0;
     var row: usize = 0;
     for (runs) |r| {
         if (r.n == 0) continue;
         if (count > 0) {
             const prev = &out[count - 1];
-            if (prev.taps + prev.n * df.TAP_ROW == r.taps) {
+            if (prev.taps + prev.n * tap_bytes == r.taps) {
                 prev.n += r.n;
                 row += r.n;
                 continue;

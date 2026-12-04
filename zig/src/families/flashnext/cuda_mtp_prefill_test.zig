@@ -148,6 +148,7 @@ fn retainCache() void {
 }
 
 const PieceScratch = struct {
+    hidden: usize = @import("cuda_prompt_wt.zig").dims,
     ids: u64 = 0,
     ple_keys: u64 = 0,
     mixed: u64 = 0,

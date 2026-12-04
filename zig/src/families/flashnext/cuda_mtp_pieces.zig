@@ -4,12 +4,9 @@ const wt = @import("cuda_prompt_wt.zig");
 const mtp = @import("cuda_mtp.zig");
 const window_graph = @import("cuda_window_graph.zig");
 
-const dims = wt.dims;
 const streams = wt.streams;
-const wide = wt.wide;
 const eps = wt.eps;
 const fc_sk = mtp.fc_sk;
-const pss_n = mtp.pss_n;
 
 /// One piece of forwardHead: the head's layer over `m` rows from `input` (main-model streams), scored when `score`.
 pub fn Piece(comptime O: type, comptime P: type) type {
@@ -28,6 +25,9 @@ pub fn Piece(comptime O: type, comptime P: type) type {
             const pp = r.p;
             const ps = pp.s;
             const ee = r.o.e;
+            const dims = ps.hidden;
+            const wide = dims * streams;
+            const pss_n = dims / 256 * streams;
             const t = r.o.tri;
             const hh = r.o.h;
             const m = r.m;
@@ -94,6 +94,9 @@ pub fn Group(comptime O: type, comptime P: type, comptime G: type) type {
             const pp = r.p;
             const ps = pp.s;
             const ee = r.o.e;
+            const dims = ps.hidden;
+            const wide = dims * streams;
+            const pss_n = dims / 256 * streams;
             const t = r.o.tri;
             const hh = r.o.h;
             const tot = r.total;

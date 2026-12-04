@@ -37,7 +37,8 @@ pub fn earlyOn(g: *batch_state.Gather, on: bool) bool {
     var at: usize = 0;
     // each stream's ids come from its own history, so every row holds the bits its own `rows` call writes
     for (g.lanes, 0..) |l, k| {
-        parts[k] = .{ .history = l.seq.history[0..], .tokens = g.ids[at..][0..l.rows], .out = g.emb[at * dims ..][0 .. l.rows * dims], .xs = g.xs[at * (dims / 32) ..][0 .. l.rows * (dims / 32)] };
+        const width = g.ngram.width();
+        parts[k] = .{ .history = l.seq.history[0..], .tokens = g.ids[at..][0..l.rows], .out = g.emb[at * width ..][0 .. l.rows * width], .xs = g.xs[at * (width / 32) ..][0 .. l.rows * (width / 32)] };
         at += l.rows;
     }
     rowsMany(g.ngram, parts[0..g.lanes.len]) catch |err| {

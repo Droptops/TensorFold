@@ -3,7 +3,7 @@ const wt = @import("cuda_prompt_wt.zig");
 const gdn = @import("cuda_gdn.zig");
 const gdn_fused = @import("cuda_gdn_fused.zig");
 const parts = @import("cuda_batch_state.zig");
-const snap_at = @import("cuda_snap.zig").layout;
+const snap = @import("cuda_snap.zig");
 
 /// A mark's rows into this lone pass when it falls inside it (after its first row, up to its last).
 fn cutOf(p: anytype, m: parts.Mark) ?usize {
@@ -20,9 +20,11 @@ pub fn inPass(p: anytype) bool {
 /// Each mark's n-gram tail: the window before the pass moved on by the mark's rows.
 pub fn tails(p: anytype) !void {
     for (p.hooks.marks) |m| if (cutOf(p, m)) |cut| {
-        const dst = m.base + snap_at.tail(m.at);
-        try p.copy(dst, p.seq.tail.ptr, snap_at.tail_size);
-        try p.shiftWindow(dst, p.s.ple_nrow, wt.wide, cut, wt.ple_tail_n, wt.wide);
+        const h = p.m.layers[0].heads;
+        const tail_size = wt.ple_tail_n * h.wide() * 2;
+        const dst = m.base + snap.bytes(m.at, false, h) - tail_size;
+        try p.copy(dst, p.seq.tail.ptr, tail_size);
+        try p.shiftWindow(dst, p.s.ple_nrow, h.wide(), cut, wt.ple_tail_n, h.wide());
     };
 }
 
@@ -31,10 +33,12 @@ pub fn cuts(p: anytype, li: usize, fused: bool) ![parts.max_marks]gdn_fused.Cut 
     var c: [parts.max_marks]gdn_fused.Cut = .{ .{}, .{} };
     for (p.hooks.marks, 0..) |m, i| if (cutOf(p, m)) |cut| {
         if (!fused) return error.UnexpectedTensor;
-        c[i] = .{ .row = @intCast(cut), .state = m.base + snap_at.state(li) };
-        const dst = m.base + snap_at.conv(li);
-        try p.copy(dst, p.seq.conv[li].ptr, snap_at.conv_size);
-        try p.shiftWindow(dst, p.s.proj, gdn.proj_width, cut, gdn.taps - 1, gdn.conv_dim);
+        const h = p.m.layers[0].heads;
+        const sh = snap.shape(h);
+        c[i] = .{ .row = @intCast(cut), .state = m.base + sh.linear * sh.conv + li * sh.state };
+        const dst = m.base + li * sh.conv;
+        try p.copy(dst, p.seq.conv[li].ptr, sh.conv);
+        try p.shiftWindow(dst, p.s.proj, h.projWidth(), cut, gdn.taps - 1, h.convDim());
     };
     return c;
 }

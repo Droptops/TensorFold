@@ -11,7 +11,7 @@ const att_rows = @import("cuda_batch_state.zig").att_rows;
 pub const head_rows_one: usize = 32;
 
 /// head_local's rows, the lane's K-slice reduce, a row's expert slots and the widest shared expert (cuda_widths.zig).
-pub const Sizes = struct { head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w };
+pub const Sizes = struct { hidden: usize = wt.dims, head_rows: usize = head_rows_one, lane_reduce: bool = true, slots: usize = wt.slots, shared: usize = wt.moe_w };
 
 /// hc_part's rows of (low + 4) floats: hc_sk slices below 64 rows (legacy kernel), <= 8 below 256 (lane), one beyond.
 pub fn hcPartRows(cap: usize) usize {

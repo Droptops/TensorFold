@@ -62,7 +62,7 @@ pub fn Follower(comptime Tri: type) type {
             const f = of(ctx);
             const r = fr orelse return f.dr.promptTaps();
             const row = firstRow(r.taps[0..r.count]) orelse return null;
-            return .{ .f = f.dr.k.tap, .out = f.dr.taps_step + @as(u64, row) * df.TAP_ROW };
+            return .{ .config = f.dr.config, .f = f.dr.k.tap, .out = f.dr.taps_step + @as(u64, row) * f.dr.config.tapBytes() };
         }
 
         fn createdFn(ctx: *anyopaque, id: u64, _: *prompt.Seq) anyerror!void {
@@ -123,7 +123,7 @@ pub fn Follower(comptime Tri: type) type {
             var nrows: usize = 0;
             for (items) |it| {
                 const s = f.slots.getPtr(it.id) orelse return error.UnknownRankSequence;
-                const run = (try df.promptRun(s.ring.ptr, f.dr.taps_prefill + it.row0 * df.TAP_ROW, it.at, it.rows, it.len, f.dr.tap_rows)) orelse continue;
+                const run = (try df.promptRun(f.dr.config.tapBytes(), s.ring.ptr, f.dr.taps_prefill + it.row0 * f.dr.config.tapBytes(), it.at, it.rows, it.len, f.dr.tap_rows)) orelse continue;
                 if (nr > 0 and (nr == df.MAX_S or nrows + run.n > df.MAX_CTX)) {
                     try f.dr.ingest(f.e.stream.*, runs[0..nr]);
                     nr = 0;
@@ -285,7 +285,7 @@ test "rank 1 replays rank 0's drafter call: the same context runs into the same 
         s.* = mine;
     }
     var runs: [df.MAX_S]df.Run = undefined;
-    const got = df.replayRuns(taps_step, &lanes, &slots, &runs);
+    const got = df.replayRuns(df.TAP_ROW, taps_step, &lanes, &slots, &runs);
     try std.testing.expectEqual(@as(usize, 1), got.len);
     // rank 0's own run for lane 0 (Drafter.draft's rule): rows 4.. of taps_step, positions 100..
     try std.testing.expectEqual(df.Run{ .ring = 0x9000, .taps = taps_step + 4 * df.TAP_ROW, .n = 2, .pos0 = 100 }, got[0]);
@@ -298,7 +298,7 @@ test "rank 1 replays rank 0's drafter call: the same context runs into the same 
     var runs0: [df.MAX_S]df.Run = undefined;
     var active0: [df.MAX_S]df.Req = undefined;
     var lost: u64 = 0;
-    const sorted = df.sort(9, taps_step, &reqs, &runs0, &active0, &lost);
+    const sorted = df.sort(df.TAP_ROW, 9, taps_step, &reqs, &runs0, &active0, &lost);
     try std.testing.expectEqual(got.len, sorted.runs.len);
     for (got, sorted.runs) |a, b| try std.testing.expect(a.taps == b.taps and a.n == b.n and a.pos0 == b.pos0);
     var staged: usize = 0;

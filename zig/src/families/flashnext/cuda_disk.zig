@@ -12,12 +12,12 @@ const words = 32; // the n-gram history, the position, whether the MTP head's ro
 /// The image's parts at `at`: words, then the state's own.
 pub fn partsOf(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
     try out.append(a, .{ .bytes = words });
-    try body(at, head, out, a);
+    try body(at, head, .full, out, a);
 }
 
 /// DeltaNet tails and states, each attention piece by layer, the tail, the head's.
-fn body(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-    const sh = snap.shape();
+fn body(at: u32, head: bool, h: @import("cuda_heads.zig").Heads, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
+    const sh = snap.shape(h);
     try out.append(a, .{ .bytes = sh.linear * sh.conv });
     try out.append(a, .{ .bytes = sh.linear * sh.state });
     try attention(at, sh.attn, out, a);
@@ -27,7 +27,7 @@ fn body(at: u32, head: bool, out: *std.ArrayList(rows.image.Part), a: Allocator)
 
 /// As cuda_snap.zig's move lays them: every layer's keys, then values, indexer keys, and pooled rows of `ratio`.
 fn attention(at: u32, layers: usize, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-    const sh = snap.shape();
+    const sh = snap.shape(.full);
     for (0..2 * layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.kv_row, .row = sh.kv_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at) * sh.index_row, .row = sh.index_row });
     for (0..layers) |_| try out.append(a, .{ .bytes = @as(u64, at / sh.ratio) * sh.index_row, .row = sh.index_row, .per = sh.ratio });
@@ -81,7 +81,7 @@ pub fn View(comptime F: type) type {
         }
 
         pub fn parts(c: *const Target, at: u32, out: *std.ArrayList(rows.image.Part), a: Allocator) !void {
-            try body(at, c.head != null, out, a);
+            try body(at, c.head != null, c.engine.heads, out, a);
         }
 
         pub fn save(c: *Target, s: *lanes.Stream, at: u32) !*State {
@@ -97,15 +97,15 @@ pub fn View(comptime F: type) type {
             const head = c.head != null;
             const st = try c.gpa.create(snap.Snap);
             errdefer c.gpa.destroy(st);
-            const n = snap.bytes(at, head, .full);
-            st.* = .{ .buf = .{ .d = c.engine.driver, .ptr = 0, .len = 0 }, .at = at, .history = .{ 0, 0 }, .head = head };
+            const n = snap.bytes(at, head, c.engine.heads);
+            st.* = .{ .buf = .{ .d = c.engine.driver, .ptr = 0, .len = 0 }, .at = at, .history = .{ 0, 0 }, .head = head, .heads = c.engine.heads };
             if (c.snap_host) st.host = try cuda.HostBuffer.alloc(c.engine.driver, n) else st.buf = try cuda.DeviceBuffer.alloc(c.engine.driver, n);
             return st;
         }
 
         /// A state from a stream that did not draft lacks the head's rows this server's parts name: it stays off disk.
         pub fn whole(c: *const Target, st: *const State) bool {
-            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(.full);
+            return st.head == (c.head != null) and st.rank_id == 0 and st.heads.eql(c.engine.heads);
         }
 
         /// What else the states depend on: 1 when the MTP head's rows are in them, plus 2 under --kv-cache fp8.

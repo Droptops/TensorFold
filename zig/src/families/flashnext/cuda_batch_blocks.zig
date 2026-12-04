@@ -44,14 +44,14 @@ pub fn pleBlock(self: anytype, lw: *const Layer, ids: []const u32) !void {
         _ = try self.lane(s.ple_emb, s.ple_xs, lw.key, s.ple_keys, s.dummy, n, 1);
         break :blk try self.lane(s.ple_emb, s.ple_xs, lw.val, s.dummy, s.ple_part, n, 4);
     };
-    if (vsk > 0) try self.sumSlices(s.ple_part, s.ple_vals, true, n * dims, vsk);
-    try self.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, dims, streams);
+    if (vsk > 0) try self.sumSlices(s.ple_part, s.ple_vals, true, n * lw.val.n, vsk);
+    try self.tri.pleGate(s.ple_keys, s.ple_vals, s.h, lw.nk.ptr, lw.nq.ptr, s.ple_gated, s.ple_pss, eps, n, lw.val.n, streams);
     // pleConv modifies s.h without updating s.pss, so the next layer's writeback must recompute s.pss.
     self.pss_ready = false;
     if (self.lanes.len == 0) {
-        try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, dims, streams, 4, 3);
+        try self.tri.pleConv(s.ple_gated, s.ple_pss, lw.nc.ptr, self.seq.tail.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow, eps, n, lw.val.n, streams, 4, 3);
         try marks.tails(self);
-        try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, wide, n, ple_tail_n, wide);
+        try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, lw.key.n, n, ple_tail_n, lw.key.n);
         return;
     }
     if (self.lanes_gdn_staged) {
@@ -61,26 +61,26 @@ pub fn pleBlock(self: anytype, lw: *const Layer, ids: []const u32) !void {
         var ac: cuda.Args = .{};
         inline for (.{ s.ple_gated, s.ple_pss, lw.nc.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow }) |v| ac.add(v);
         ac.add(eps);
-        inline for (.{ dims, streams, 4, 3 }) |v| ac.add(cint(v));
+        inline for (.{ lw.val.n, streams, 4, 3 }) |v| ac.add(cint(v));
         ac.add(ple_tab);
-        try cuda.launch.launch(self.k.ple_conv_lanes, .{ .grid = .{ .x = self.lanes_gdn_row_cap, .y = @intCast(cdiv(wide, 512)), .z = nl }, .block = .{ .x = 512 } }, self.stream, &ac);
+        try cuda.launch.launch(self.k.ple_conv_lanes, .{ .grid = .{ .x = self.lanes_gdn_row_cap, .y = @intCast(cdiv(lw.key.n, 512)), .z = nl }, .block = .{ .x = 512 } }, self.stream, &ac);
         var as: cuda.Args = .{};
         as.add(s.ple_nrow);
-        as.add(cint(wide));
+        as.add(cint(lw.key.n));
         as.add(cint(ple_tail_n));
         as.add(ple_tab);
-        try cuda.launch.launch(self.k.ple_shift_lanes, .{ .grid = .{ .x = @intCast(cdiv(wide, 256)), .y = nl }, .block = .{ .x = 256 } }, self.stream, &as);
+        try cuda.launch.launch(self.k.ple_shift_lanes, .{ .grid = .{ .x = @intCast(cdiv(lw.key.n, 256)), .y = nl }, .block = .{ .x = 256 } }, self.stream, &as);
         return;
     }
     // shared rounds: each lane's rows convolved over its own stream's tail, the launch its lone pass makes
     const fuse_ple = @import("cuda_batch_gdn_lanes.zig").rollbackStageOn();
     var row0: usize = 0;
     for (self.lanes) |l| {
-        const g = row0 * wide * 2;
-        if (fuse_ple) if (l.keep) |kp| if (kp.ple_tail != 0) try self.copy(kp.ple_tail, l.seq.tail.ptr, ple_tail_n * wide * 2);
-        try self.tri.pleConv(s.ple_gated + g, s.ple_pss + row0 * streams * 4, lw.nc.ptr, l.seq.tail.ptr, lw.ple_cw.ptr, s.h + g, s.h + g, s.ple_nrow + g, eps, l.rows, dims, streams, 4, 3);
-        if (fuse_ple) if (l.keep) |kp| if (kp.ple_nrow != 0) try self.copy(kp.ple_nrow, s.ple_nrow + g, l.rows * wide * 2);
-        try self.shiftWindow(l.seq.tail.ptr, s.ple_nrow + g, wide, l.rows, ple_tail_n, wide);
+        const g = row0 * lw.key.n * 2;
+        if (fuse_ple) if (l.keep) |kp| if (kp.ple_tail != 0) try self.copy(kp.ple_tail, l.seq.tail.ptr, ple_tail_n * lw.key.n * 2);
+        try self.tri.pleConv(s.ple_gated + g, s.ple_pss + row0 * streams * 4, lw.nc.ptr, l.seq.tail.ptr, lw.ple_cw.ptr, s.h + g, s.h + g, s.ple_nrow + g, eps, l.rows, lw.val.n, streams, 4, 3);
+        if (fuse_ple) if (l.keep) |kp| if (kp.ple_nrow != 0) try self.copy(kp.ple_nrow, s.ple_nrow + g, l.rows * lw.key.n * 2);
+        try self.shiftWindow(l.seq.tail.ptr, s.ple_nrow + g, lw.key.n, l.rows, ple_tail_n, lw.key.n);
         row0 += l.rows;
     }
 }
@@ -217,7 +217,7 @@ pub fn moeBlockKeep(self: anytype, lw: *const Layer, keep: LayerKeep) !void {
     const s = self.s;
     const n = self.rows;
     const pairs = n * s.slots;
-    try self.copy(keep.moe_x, s.mixed, n * dims * 2);
+    try self.copy(keep.moe_x, s.mixed, n * s.hidden * 2);
     const plan: cuda.grouped.Plan = .{ .members = s.members, .items = s.items, .counts = s.counts, .rank = s.rank, .hist = s.hist };
     // a FITQ layer's token rows on the side stream beside the router and top-k (they read the input alone)
     const early = if (lw.native_experts) |*native| try moe_native.produceEarly(self, native, n, plan) else null;
@@ -226,7 +226,13 @@ pub fn moeBlockKeep(self: anytype, lw: *const Layer, keep: LayerKeep) !void {
         self.tri.routeFuseGlue()
     else
         null;
-    if (fuse_glue) |g| {
+    if (lw.heads.eql(.qwen4_moe)) {
+        const glue = self.tri.own orelse return error.NativeGlueRequired;
+        const experts = lw.native_experts.?.experts.count;
+        const hidden = lw.native_experts.?.experts.dims;
+        try glue.route.logits(self.stream, s.mixed, hidden, lw.router.ptr, s.router_l, n, hidden, experts + 1);
+        try glue.route.topk(self.stream, s.router_l, experts + 1, experts, s.slots - 1, s.picks, s.wts, s.slots, n, true);
+    } else if (fuse_glue) |g| {
         const ep = if (lw.native_experts) |*native| if (native.world != 1) &native.experts else null else null;
         if (ep) |owned| {
             try g.routeFused(self.stream, s.mixed, dims, lw.router.ptr, s.router_l, s.picks, s.wts, s.picks_ep, owned.first, owned.stride, owned.count, s.router_arrive, n);

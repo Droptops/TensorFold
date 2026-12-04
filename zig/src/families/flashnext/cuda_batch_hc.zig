@@ -22,7 +22,7 @@ pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
     const feed = @import("cuda_glue_feed.zig");
     const fitq_rows = n >= feed.rows_from and feed.rowsOn();
     const down = (hc_w.down.native != null and n >= 64 and !promptFused(pass, hc_w, n)) or (hc_w.down.fitq != null and fitq_rows);
-    return down and std.meta.eql(keep, parts.HcKeep{}) and dims == 2560 and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
+    return down and std.meta.eql(keep, parts.HcKeep{}) and hc_w.down.k == wide and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 
 /// Whether a prompt pass's rows take tiles.readoutFused: the setting, tiles.fused_rows or more, its BF16 shapes.
@@ -140,20 +140,20 @@ pub fn readoutNative(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     if (bf16FastEligible(pass, hc_w, r0, n, parts.HcKeep{})) return readoutBf16Fast(pass, hc_w, n);
     const s = pass.s;
     const inj = s.inj + r0 * streams * 2;
-    const norm = s.norm + r0 * wide * 2;
-    const act = s.act + r0 * low * 2;
-    const xs_act = s.xs_act + r0 * (low / 32) * 4;
+    const norm = s.norm + r0 * hc_w.down.k * 2;
+    const act = s.act + r0 * hc_w.up.k * 2;
+    const xs_act = s.xs_act + r0 * (hc_w.up.k / 32) * 4;
     const down = hc_w.down.native orelse return error.UnexpectedTensor;
     const up = hc_w.up.native orelse return error.UnexpectedTensor;
     if (n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor; // one slice within hc_part (hcPartRows)
-    const sk: usize = if (slicesOn() and pass.tri.reduceActOwned()) try pass.k.nativeSlices(pass.stream, norm, wide, n, down, s.hc_part, s.native_part) else blk: {
-        try pass.k.nativeMatmul(pass.stream, norm, wide, n, down, s.hc_part, s.native_part, .f32);
+    const sk: usize = if (slicesOn() and pass.tri.reduceActOwned()) try pass.k.nativeSlices(pass.stream, norm, hc_w.down.k, n, down, s.hc_part, s.native_part) else blk: {
+        try pass.k.nativeMatmul(pass.stream, norm, hc_w.down.k, n, down, s.hc_part, s.native_part, .f32);
         break :blk 1;
     };
     const inj_ptr = if (hc_w.has_inj == 1) inj else act;
-    try pass.tri.hcReduceAct(if (sk > 1) s.native_part else s.hc_part, act, xs_act, inj_ptr, sk, n, streams, low, hc_w.n_down, hc_w.has_inj);
-    try pass.k.nativeMatmul(pass.stream, act, low, n, up, s.hc_up, s.native_part, .bf16);
-    try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * dims * 2, s.xsm + r0 * (dims / 32) * 4, n, dims, streams);
+    try pass.tri.hcReduceAct(if (sk > 1) s.native_part else s.hc_part, act, xs_act, inj_ptr, sk, n, streams, hc_w.up.k, hc_w.n_down, hc_w.has_inj);
+    try pass.k.nativeMatmul(pass.stream, act, hc_w.up.k, n, up, s.hc_up, s.native_part, .bf16);
+    try pass.tri.hcDenseMix(s.hc_up, norm, s.mixed + r0 * (hc_w.down.k / streams) * 2, s.xsm + r0 * (hc_w.down.k / streams / 32) * 4, n, hc_w.down.k / streams, streams);
 }
 
 test "fused read-out: on takes the tiles from 768 rows and 0 keeps the five launches" {

@@ -37,13 +37,13 @@ pub fn pooledBytes(cap: usize) usize {
 
 /// Every attention layer's contiguous caches for `cap` positions: keys, values, indexer keys and pooled blocks.
 fn attnBytes(cap: usize, h: Heads) usize {
-    return attn_n * (2 * kvBytes(cap, h) + indexBytes(cap) + pooledBytes(cap));
+    return h.fullLayers() * (2 * kvBytes(cap, h) + indexBytes(cap) + pooledBytes(cap));
 }
 
 /// Device bytes `Engine.newSeq(cap)` allocates: conv tails, recurrent states, KV with indexer keys, the n-gram tail.
 pub fn seqBytes(cap: usize, h: Heads) usize {
-    const linear = linear_n * (convBytes(h) + stateBytes(h));
-    return linear + attnBytes(cap, h) + wt.ple_tail_n * wt.wide * 2;
+    const linear = h.linearLayers() * (convBytes(h) + stateBytes(h));
+    return linear + attnBytes(cap, h) + wt.ple_tail_n * h.wide() * 2;
 }
 
 /// Contiguous storage or the page diagnostic's rounded arena and table, with every live allocation priced.

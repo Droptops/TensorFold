@@ -177,7 +177,7 @@ static __device__ __forceinline__ void gdn_lanes_roll(
     }
 
 // The whole layer's heads (fn_gdn_lanes_keep / front / chain / shift + _p twins), and one rank's 8 and 24 (_h8).
-FN_GDN_LANES(, 16, 48)
+FN_GDN_LANES(, 16, FN_GDN_VALUE_HEADS)
 FN_GDN_LANES(_h8, 8, 24)
 #undef FN_GDN_LANES
 

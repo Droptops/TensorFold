@@ -131,7 +131,7 @@ extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr(c
                                                                               const float* gb, const float* state_in,
                                                                               float* state_out, int rows, float* ys_out,
                                                                               int range) {
-    gdn_tpr::chain<16, 48, 4, 16, false>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, false>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 // fn_gdn_chain_tpr on one rank's 8 key and 24 value heads.
@@ -147,7 +147,7 @@ extern "C" __global__ void __launch_bounds__(4 * gdn_tpr::DV) fn_gdn_chain_tpr_s
                                                                                     const float* gb, const float* state_in,
                                                                                     float* state_out, int rows, float* ys_out,
                                                                                     int range) {
-    gdn_tpr::chain<16, 48, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
+    gdn_tpr::chain<16, FN_GDN_VALUE_HEADS, 4, 16, true>(qn, kn, v, gb, state_in, state_out, rows, ys_out, range);
 }
 
 // fn_gdn_chain_tpr_short on one rank's 8 key and 24 value heads.

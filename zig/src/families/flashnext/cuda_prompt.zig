@@ -202,6 +202,10 @@ pub const Engine = struct {
         e.store = try Store.open(gpa, io, e.model_dir);
         errdefer e.store.deinit();
         e.widths = try @import("cuda_config.zig").widthsIn(gpa, io, e.model_dir);
+        e.store.qwen4_config = e.widths.top_k == @import("cuda_widths.zig").qwen4_moe.top_k;
+        if (e.store.target()) |identity| if (identity.modelType()) |tag| {
+            if (e.store.qwen4_config != std.mem.eql(u8, tag, "qwen4_moe")) return error.UnsupportedCheckpoint;
+        };
         var steps = ahead.Steps.begin(gpa, io, &e.store); // layer records read ahead of the loader; each stage's second
         defer steps.abort();
         e.store.keep_cache = try ahead.Steps.keep(driver); // the file stays in the page cache (TF_FLASHNEXT_LOAD_CACHE)
@@ -212,7 +216,10 @@ pub const Engine = struct {
         errdefer if (early) e.ngram.deinit();
         errdefer kits.free(e);
         const up = if (e.fitq) |k| &k.up else null;
-        e.table = try embed.Table.load(driver, &e.store, vocab, dims);
+        const qwen = e.store.isQwen4Moe();
+        const hidden: usize = if (qwen) @import("fitq_roles.zig").qwen4_moe.hidden else dims;
+        const layer_count: usize = if (qwen) 40 else layers_n;
+        e.table = try embed.Table.load(driver, &e.store, vocab, hidden);
         errdefer e.table.deinit();
         e.eos = try ple.eosOf(gpa, io, e.model_dir);
         const fl = @import("cuda_fitq_load.zig");
@@ -229,7 +236,7 @@ pub const Engine = struct {
         const rows = try gpa.alloc(f32, 3 * fb.max_pocket * dims);
         defer gpa.free(rows);
         var learned: usize = 0;
-        for (0..layers_n) |i| {
+        for (0..layer_count) |i| {
             const cap = fb.max_pocket * dims;
             var pk: load.Pocket = .{ .gate = rows[0..cap], .up = rows[cap..][0..cap], .down = rows[2 * cap ..][0..cap] };
             e.layers[i] = try load.loadLayerRank(gpa, driver, stream, &e.store, pack_fn, i, world, rank, &pk, e.fitq);
@@ -263,7 +270,7 @@ pub const Engine = struct {
         }
         errdefer if (e.ngram_dev) |*x| x.deinit();
         steps.stage("n-gram table settled, card mapping");
-        e.batch_k = try batch.Kernels.load(driver);
+        e.batch_k = try batch.Kernels.loadForHeads(driver, e.heads);
         errdefer e.batch_k.deinit();
         if (@import("cuda_tfq3.zig").isTfq3(gpa, io, e.model_dir)) try e.batch_k.loadTfq3(driver);
         e.batch_k.native_lane.fuse_split_n = fuse_split_n;
@@ -340,7 +347,7 @@ pub const Engine = struct {
     /// The resident weights a pass reads, with the taught layers' pockets.
     pub fn model(e: *Engine) batch.Model {
         const m = e.pockets.mask();
-        return .{ .table = e.table.view(), .collective = e.collective, .tp2 = e.tp2, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .ngram_dev = if (e.ngram_dev) |*x| x else null, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
+        return .{ .hidden = e.table.dims, .table = e.table.view(), .collective = e.collective, .tp2 = e.tp2, .layers = e.layers[0..e.n_layers], .mixer = e.mixer, .head = e.head_q, .ngram = &e.ngram, .ngram_dev = if (e.ngram_dev) |*x| x else null, .pocket = if (m != 0) .{ .ctx = e, .add = servePocket, .layers = m } else null };
     }
 
     /// The weights a pass of streams that read the model as shipped reads (untaught): the pockets left out.
@@ -479,7 +486,7 @@ pub const Engine = struct {
         }
         // head_local: the draft head's lanes on one GPU, a pass's rows split; native_part only where the lane reduces
         const parts = @import("cuda_batch_state.zig");
-        const z: parts.Sizes = .{ .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters, .slots = e.widths.slots(), .shared = e.widths.shared };
+        const z: parts.Sizes = .{ .hidden = e.table.dims, .head_rows = if (e.collective != null) @max(rows, parts.head_rows_one) else parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters, .slots = e.widths.slots(), .shared = e.widths.shared };
         var s = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
         errdefer s.free(e.gpa);
         // FITQ segment tables name the scratch's rows: once a scratch, never inside a graph
@@ -498,7 +505,7 @@ pub const Engine = struct {
         if (e.halves) |*b| b.free(e.gpa);
         e.halves = null;
         const parts = @import("cuda_batch_state.zig");
-        const z: parts.Sizes = .{ .head_rows = parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters };
+        const z: parts.Sizes = .{ .hidden = e.table.dims, .head_rows = parts.head_rows_one, .lane_reduce = !e.batch_k.native_lane.clusters };
         e.halves = try batch.Scratch.alloc(e.gpa, e.driver, e.stream.*, rows, z);
         kits.prepare(e, a) catch |err| {
             e.halves.?.free(e.gpa);

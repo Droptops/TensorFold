@@ -6,7 +6,7 @@ const mixed = @import("cuda_mixed_experts.zig");
 pub fn run(self: anytype, native: *const mixed.Owned, n: usize) !void {
     if (!native.split_shared and native.rank != 0) return;
     const s = self.s;
-    const dims = wt.dims;
+    const dims = native.experts.dims;
     const glue = self.tri.own orelse return error.NativeGlueRequired;
     const width = if (native.split_shared) native.shared_width / 2 else native.shared_width;
     // native lanes only: a projection without its weight (a FITQ one's) is refused before any launch

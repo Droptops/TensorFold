@@ -7,7 +7,6 @@ const window_graph = @import("cuda_window_graph.zig");
 const mm = @import("dflash_mm.zig");
 const df = @import("dflash.zig");
 const Drafter = df.Drafter;
-const D = df.D;
 
 fn go(f: cuda.Function, grid: cuda.Dim3, threads: u32, s: cuda.Stream, a: *cuda.Args) !void {
     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
@@ -136,11 +135,11 @@ fn recordIngest(dr: *Drafter, s: cuda.Stream, n: usize) !cuda.graph.Graph {
 
 /// `n` context rows (cin, cpos, crings uploaded) through fc, the hidden norm and each layer's k, v into the rings.
 pub fn ingestPass(dr: *Drafter, s: cuda.Stream, n: usize) !void {
-    try lin(dr, s, dr.cin, 5 * D, dr.fc, dr.c1, n, false);
-    try rmsnorm(dr, s, dr.c1, D, dr.hnorm, dr.ctx, 0, n);
+    try lin(dr, s, dr.cin, 5 * dr.config.hidden, dr.fc, dr.c1, n, false);
+    try rmsnorm(dr, s, dr.c1, dr.config.hidden, dr.hnorm, dr.ctx, 0, n);
     for (dr.layers, 0..) |l, li| {
         const done = if (dr.p5) |p5| try p5.tryIngestKv(dr, s, li, n) else false;
-        if (!done) try lin(dr, s, dr.ctx, D, l.kv, dr.ckv, n, false);
+        if (!done) try lin(dr, s, dr.ctx, dr.config.hidden, l.kv, dr.ckv, n, false);
         var a: cuda.Args = .{};
         a.add(dr.ckv);
         a.add(l.kn);
@@ -148,8 +147,8 @@ pub fn ingestPass(dr: *Drafter, s: cuda.Stream, n: usize) !void {
         a.add(dr.crings);
         a.add(@as(i32, @intCast(li)));
         a.add(df.EPS);
-        a.add(df.THETA);
-        try go(dr.k.ctx_kv, .{ .x = @intCast(n), .y = 8 }, 64, s, &a);
+        a.add(dr.config.theta);
+        try go(dr.k.ctx_kv, .{ .x = @intCast(n), .y = dr.config.kv_heads }, 64, s, &a);
     }
 }
 
@@ -161,7 +160,7 @@ fn conv(dr: *const Drafter, s: cuda.Stream, z: u64, which: i32, base: u64, out: 
     a.add(base);
     a.add(out);
     a.add(@as(i32, @intFromBool(add)));
-    try go(dr.k.conv, .{ .x = @intCast(m), .y = cols(D) }, 256, s, &a);
+    try go(dr.k.conv, .{ .x = @intCast(m), .y = cols(dr.config.hidden) }, 256, s, &a);
 }
 
 /// Keys at most a block row of the pass sees: its ring window (from its start, at most WIN) and the block's.
@@ -189,17 +188,17 @@ fn attention(dr: *const Drafter, st: cuda.Stream, li: usize, S: usize, mode: u8)
     a.add(df.SCALE);
     if (mode == 0) {
         a.add(dr.att);
-        return go(dr.k.attn_fused, .{ .x = @intCast(S), .y = 8, .z = df.BLOCK }, 512, st, &a);
+        return go(dr.k.attn_fused, .{ .x = @intCast(S), .y = dr.config.heads / 4, .z = df.BLOCK }, 512, st, &a);
     }
     for ([_]u64{ dr.pm, dr.pl, dr.pacc }) |p| a.add(p);
     if (mode == 3) {
-        try go(dr.k.attn_mma, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 128, st, &a);
+        try go(dr.k.attn_mma, .{ .x = @intCast(S), .y = dr.config.heads / 4, .z = df.CH }, 128, st, &a);
     } else {
-        try go(dr.k.attn_part, .{ .x = @intCast(S), .y = 8, .z = df.CH }, 256, st, &a);
+        try go(dr.k.attn_part, .{ .x = @intCast(S), .y = dr.config.heads / 4, .z = df.CH }, 256, st, &a);
     }
     var b: cuda.Args = .{};
     for ([_]u64{ dr.pm, dr.pl, dr.pacc, dr.att }) |p| b.add(p);
-    try go(dr.k.attn_merge, .{ .x = @intCast(S * df.BLOCK), .y = df.QH }, df.HD, st, &b);
+    try go(dr.k.attn_merge, .{ .x = @intCast(S * df.BLOCK), .y = dr.config.heads }, df.HD, st, &b);
 }
 
 /// The block pass for `S` streams (tables uploaded for `sp`): the target's embedding, 5 layers (data-parallel on `sp.co
@@ -273,12 +272,12 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
     const my_m = my_s * df.BLOCK;
     const st = e.stream.*;
     // the target's embedding: written into every stream of the scratch's rows, stream 0 taken
-    try tri.embedRows(e.table.view(), dr.ids, sc.h, D, wt.streams, my_m);
+    try tri.embedRows(e.table.view(), dr.ids, sc.h, dr.config.hidden, wt.streams, my_m);
     {
         var a: cuda.Args = .{};
         a.add(sc.h);
         a.add(dr.x);
-        try go(dr.k.stream0, .{ .x = @intCast(my_m), .y = cols(D) }, 256, st, &a);
+        try go(dr.k.stream0, .{ .x = @intCast(my_m), .y = cols(dr.config.hidden) }, 256, st, &a);
     }
     const p5_st = if (cuda.fitq.p5.on()) dr.p5 else null;
     for (dr.layers, 0..) |l, li| {
@@ -290,17 +289,17 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
                     try p5.rmsnormRot512(st, dr.x, l.in_norm, dr.y, fl.isign, dr.kit.?.x, my_m);
                     try dr.kit.?.runFed(st, fl, my_m);
                 } else {
-                    try rmsnorm(dr, st, dr.x, D, l.in_norm, dr.y, 0, my_m);
-                    try lin(dr, st, dr.y, D, l.a_proj, dr.dyn, my_m, false);
+                    try rmsnorm(dr, st, dr.x, dr.config.hidden, l.in_norm, dr.y, 0, my_m);
+                    try lin(dr, st, dr.y, dr.config.hidden, l.a_proj, dr.dyn, my_m, false);
                 }
             } else {
                 const prev = dr.layers[li - 1];
                 if (lp.?.a_proj_fed) |fl| {
-                    try p5.convRmsnormRot512(st, dr.a, dr.dyn, 1, prev.m_base + 2 * D * 2, dr.x, l.in_norm, dr.y, fl.isign, dr.kit.?.x, my_m);
+                    try p5.convRmsnormRot512(st, dr.a, dr.dyn, 1, prev.m_base + 2 * dr.config.hidden * 2, dr.x, l.in_norm, dr.y, fl.isign, dr.kit.?.x, my_m);
                     try dr.kit.?.runFed(st, fl, my_m);
                 } else {
-                    try p5.convRmsnorm(st, dr.a, dr.dyn, 1, prev.m_base + 2 * D * 2, dr.x, l.in_norm, dr.y, my_m);
-                    try lin(dr, st, dr.y, D, l.a_proj, dr.dyn, my_m, false);
+                    try p5.convRmsnorm(st, dr.a, dr.dyn, 1, prev.m_base + 2 * dr.config.hidden * 2, dr.x, l.in_norm, dr.y, my_m);
+                    try lin(dr, st, dr.y, dr.config.hidden, l.a_proj, dr.dyn, my_m, false);
                 }
             }
             if (lp.?.qkv_ok and my_m <= 8) {
@@ -308,45 +307,45 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
                 if (my_m <= 4) try dr.kit.?.k.decode4(st, .t6, &lp.?.qkv_segs, @intCast(my_m), &lp.?.qkv_vs) else try dr.kit.?.k.decode(st, .t6, &lp.?.qkv_segs, @intCast(my_m));
             } else {
                 try conv(dr, st, dr.y, 0, l.a_base, dr.y2, false, my_m);
-                try lin(dr, st, dr.y2, D, l.qkv, dr.qkv, my_m, false);
+                try lin(dr, st, dr.y2, dr.config.hidden, l.qkv, dr.qkv, my_m, false);
             }
         } else {
-            try rmsnorm(dr, st, dr.x, D, l.in_norm, dr.y, 0, my_m);
-            try lin(dr, st, dr.y, D, l.a_proj, dr.dyn, my_m, false);
+            try rmsnorm(dr, st, dr.x, dr.config.hidden, l.in_norm, dr.y, 0, my_m);
+            try lin(dr, st, dr.y, dr.config.hidden, l.a_proj, dr.dyn, my_m, false);
             try conv(dr, st, dr.y, 0, l.a_base, dr.y2, false, my_m);
-            try lin(dr, st, dr.y2, D, l.qkv, dr.qkv, my_m, false);
+            try lin(dr, st, dr.y2, dr.config.hidden, l.qkv, dr.qkv, my_m, false);
         }
         {
             var a: cuda.Args = .{};
             a.add(dr.qkv);
-            a.add(@as(i32, @intCast(df.QKV)));
+            a.add(@as(i32, @intCast(dr.config.fusedWidth())));
             a.add(l.qn);
             a.add(l.kn);
             a.add(dr.bpos);
             a.add(df.EPS);
-            a.add(df.THETA);
+            a.add(dr.config.theta);
             a.add(dr.q);
             a.add(dr.kb);
             a.add(dr.vb);
-            try go(dr.k.block_qkv, .{ .x = @intCast(my_m), .y = df.QH + 8 }, 64, st, &a);
+            try go(dr.k.block_qkv, .{ .x = @intCast(my_m), .y = dr.config.heads + dr.config.kv_heads }, 64, st, &a);
         }
         try attention(dr, st, li, my_s, mode);
-        try lin(dr, st, dr.att, df.QW, l.o, dr.a, my_m, false);
+        try lin(dr, st, dr.att, dr.config.queryWidth(), l.o, dr.a, my_m, false);
         // the MLP, wrapped in the MLP conv
         if (p5_st) |p5| {
             if (lp.?.m_proj_fed) |fl| {
-                try p5.convRmsnormRot512(st, dr.a, dr.dyn, 1, l.a_base + 2 * D * 2, dr.x, l.post_norm, dr.y, fl.isign, dr.kit.?.x, my_m);
+                try p5.convRmsnormRot512(st, dr.a, dr.dyn, 1, l.a_base + 2 * dr.config.hidden * 2, dr.x, l.post_norm, dr.y, fl.isign, dr.kit.?.x, my_m);
                 try dr.kit.?.runFed(st, fl, my_m);
             } else {
-                try p5.convRmsnorm(st, dr.a, dr.dyn, 1, l.a_base + 2 * D * 2, dr.x, l.post_norm, dr.y, my_m);
-                try lin(dr, st, dr.y, D, l.m_proj, dr.dyn, my_m, false);
+                try p5.convRmsnorm(st, dr.a, dr.dyn, 1, l.a_base + 2 * dr.config.hidden * 2, dr.x, l.post_norm, dr.y, my_m);
+                try lin(dr, st, dr.y, dr.config.hidden, l.m_proj, dr.dyn, my_m, false);
             }
             if (lp.?.gu_ok and my_m <= 8) {
                 try p5.convRot512Multi(st, dr.y, dr.dyn, 0, l.m_base, 0, &lp.?.gu_signs, my_m);
                 if (my_m <= 4) try dr.kit.?.k.decode4(st, .t6, &lp.?.gu_segs, @intCast(my_m), &lp.?.gu_vs) else try dr.kit.?.k.decode(st, .t6, &lp.?.gu_segs, @intCast(my_m));
             } else {
                 try conv(dr, st, dr.y, 0, l.m_base, dr.y2, false, my_m);
-                try lin(dr, st, dr.y2, D, l.gu, dr.gu, my_m, false);
+                try lin(dr, st, dr.y2, dr.config.hidden, l.gu, dr.gu, my_m, false);
             }
             if (lp.?.down_fed) |fl| {
                 try p5.swigluRot512(st, dr.gu, fl.isign, dr.kit.?.x, my_m);
@@ -355,26 +354,26 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
                 var a: cuda.Args = .{};
                 a.add(dr.gu);
                 a.add(dr.act);
-                a.add(@as(i32, @intCast(df.FF)));
-                try go(dr.k.swiglu, .{ .x = @intCast(my_m), .y = cols(df.FF) }, 256, st, &a);
-                try lin(dr, st, dr.act, df.FF, l.down, dr.a, my_m, false);
+                a.add(@as(i32, @intCast(dr.config.intermediate)));
+                try go(dr.k.swiglu, .{ .x = @intCast(my_m), .y = cols(dr.config.intermediate) }, 256, st, &a);
+                try lin(dr, st, dr.act, dr.config.intermediate, l.down, dr.a, my_m, false);
             }
-            if (li + 1 == dr.layers.len) try conv(dr, st, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, my_m);
+            if (li + 1 == dr.layers.len) try conv(dr, st, dr.a, 1, l.m_base + 2 * dr.config.hidden * 2, dr.x, true, my_m);
         } else {
-            try conv(dr, st, dr.a, 1, l.a_base + 2 * D * 2, dr.x, true, my_m);
-            try rmsnorm(dr, st, dr.x, D, l.post_norm, dr.y, 0, my_m);
-            try lin(dr, st, dr.y, D, l.m_proj, dr.dyn, my_m, false);
+            try conv(dr, st, dr.a, 1, l.a_base + 2 * dr.config.hidden * 2, dr.x, true, my_m);
+            try rmsnorm(dr, st, dr.x, dr.config.hidden, l.post_norm, dr.y, 0, my_m);
+            try lin(dr, st, dr.y, dr.config.hidden, l.m_proj, dr.dyn, my_m, false);
             try conv(dr, st, dr.y, 0, l.m_base, dr.y2, false, my_m);
-            try lin(dr, st, dr.y2, D, l.gu, dr.gu, my_m, false);
+            try lin(dr, st, dr.y2, dr.config.hidden, l.gu, dr.gu, my_m, false);
             {
                 var a: cuda.Args = .{};
                 a.add(dr.gu);
                 a.add(dr.act);
-                a.add(@as(i32, @intCast(df.FF)));
-                try go(dr.k.swiglu, .{ .x = @intCast(my_m), .y = cols(df.FF) }, 256, st, &a);
+                a.add(@as(i32, @intCast(dr.config.intermediate)));
+                try go(dr.k.swiglu, .{ .x = @intCast(my_m), .y = cols(dr.config.intermediate) }, 256, st, &a);
             }
-            try lin(dr, st, dr.act, df.FF, l.down, dr.a, my_m, false);
-            try conv(dr, st, dr.a, 1, l.m_base + 2 * D * 2, dr.x, true, my_m);
+            try lin(dr, st, dr.act, dr.config.intermediate, l.down, dr.a, my_m, false);
+            try conv(dr, st, dr.a, 1, l.m_base + 2 * dr.config.hidden * 2, dr.x, true, my_m);
         }
     }
     // every prediction row normed into the scratch's head input (and its 32-group sums), through the target's own head;
@@ -383,21 +382,21 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
     const my_m_head = my_s * P;
     if (sp.dp) {
         const half_m = sp.half * P;
-        const n_gather = half_m * D * 2;
+        const n_gather = half_m * dr.config.hidden * 2;
         const x = dr.exchange.?;
         if (sc.cap >= 2 * half_m) {
             const mine = sc.mixed + dr.rank * n_gather;
-            try rmsnormOut(dr, st, dr.x, D, dr.norm, mine, 0, my_m_head, p_rows);
+            try rmsnormOut(dr, st, dr.x, dr.config.hidden, dr.norm, mine, 0, my_m_head, p_rows);
             try x.gather(x.ctx, mine, sc.mixed, n_gather, st.handle);
         } else {
             // odd S with scratch capped below 2 * half_m: gather in dr.y (always MAX_M rows) then copy M_head rows to s
             const mine = dr.y + dr.rank * n_gather;
-            try rmsnormOut(dr, st, dr.x, D, dr.norm, mine, 0, my_m_head, p_rows);
+            try rmsnormOut(dr, st, dr.x, dr.config.hidden, dr.norm, mine, 0, my_m_head, p_rows);
             try x.gather(x.ctx, mine, dr.y, n_gather, st.handle);
-            try copy(st, sc.mixed, dr.y, M_head * D * 2);
+            try copy(st, sc.mixed, dr.y, M_head * dr.config.hidden * 2);
         }
     } else {
-        try rmsnormOut(dr, st, dr.x, D, dr.norm, sc.mixed, sc.xsm, M_head, p_rows);
+        try rmsnormOut(dr, st, dr.x, dr.config.hidden, dr.norm, sc.mixed, sc.xsm, M_head, p_rows);
     }
     var p: batch.Pass(Tri) = .{ .gpa = e.gpa, .io = e.io, .stream = st, .tri = tri, .k = &e.batch_k, .s = sc, .m = e.model(), .seq = undefined, .hooks = .{ .logits = .none } };
     const n_cols = if (dr.world == 1) df.VOCAB else p.headCols();
@@ -412,7 +411,7 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
         const b1 = M_head - b0;
         try kit.run(st, tab, sc.mixed, b0);
         try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, 0, b0, chunks);
-        try kit.run(st, tab, sc.mixed + b0 * D * 2, b1);
+        try kit.run(st, tab, sc.mixed + b0 * dr.config.hidden * 2, b1);
         try top16Part(dr, st, kit.head, n_cols, dr.rank * n_cols, b0, b1, chunks);
     } else {
         const h = try head(dr, &p, M_head); // this rank's vocabulary columns (all of them on one card)
@@ -431,7 +430,7 @@ fn passBody(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, sc: anytype,
         try x.gather(x.ctx, best, dr.xg.?.ptr, M_head * df.CW * 4, st.handle);
     }
     // Only rank 0 runs select() and reads dr.g; skip the selector projection on peer ranks.
-    if (dr.rank == 0) try lin(dr, st, sc.mixed, D, dr.hproj, dr.g, M_head, true);
+    if (dr.rank == 0) try lin(dr, st, sc.mixed, dr.config.hidden, dr.hproj, dr.g, M_head, true);
 }
 
 /// The target's head over the pass's `M` normed rows (the scratch's mixed): this rank's vocabulary columns (`cols`; all

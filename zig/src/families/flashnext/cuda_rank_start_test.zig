@@ -44,7 +44,7 @@ fn session(rank: usize, pair: *[2]c_int) !ranks.Session {
         if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblock) < 0) return error.Nonblocking;
     }
     Fake.entered = null;
-    var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = undefined };
+    var s: ranks.Session = .{ .gpa = std.testing.allocator, .rank = rank, .link = .{ .fd = pair[0] }, .collective = @as(@import("cuda_collective.zig").Collective, undefined) };
     s.collective.?.failed = false;
     s.collective.?.round_graph = null;
     s.collective.?.comm = @ptrFromInt(0x1000);

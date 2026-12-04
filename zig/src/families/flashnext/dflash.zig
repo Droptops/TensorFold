@@ -127,7 +127,7 @@ pub const Req = struct { slot: *Slot, pos: i64, n: usize, anchor: u32, propose: 
 /// A round's requests sorted: their kept rows as context runs, and those that propose, in order.
 pub const Sorted = struct { runs: []const Run, active: []const Req };
 /// Each request's kept rows still in taps_step (written in round `rounds`) as a run, else its context restarts at its
-pub fn sort(rounds: u64, taps_step: u64, reqs: []const Req, runs: *[MAX_S]Run, active: *[MAX_S]Req, lost: *u64) Sorted {
+pub fn sort(tap_bytes: usize, rounds: u64, taps_step: u64, reqs: []const Req, runs: *[MAX_S]Run, active: *[MAX_S]Req, lost: *u64) Sorted {
     var nr: usize = 0;
     var na: usize = 0;
     for (reqs) |q| {
@@ -142,7 +142,7 @@ pub fn sort(rounds: u64, taps_step: u64, reqs: []const Req, runs: *[MAX_S]Run, a
             lost.* += 1;
             continue;
         }
-        runs[nr] = .{ .ring = s.ring.ptr, .taps = taps_step + s.v_row0 * TAP_ROW, .n = q.n, .pos0 = s.v_pos0 };
+        runs[nr] = .{ .ring = s.ring.ptr, .taps = taps_step + s.v_row0 * tap_bytes, .n = q.n, .pos0 = s.v_pos0 };
         nr += 1;
     }
     return .{ .runs = runs[0..nr], .active = active[0..na] };
@@ -194,6 +194,7 @@ pub const IngestGraphCache = graph.IngestGraphCache;
 pub const BlockGraphKey = graph.BlockGraphKey;
 pub const BlockGraphCache = graph.BlockGraphCache;
 pub const Drafter = struct {
+    config: @import("dflash2_config.zig").Config = .{},
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
     module: cuda.Module,
@@ -325,12 +326,12 @@ pub const Drafter = struct {
 
     /// Where a prompt chunk's taps go (rows from 0).
     pub fn promptTaps(dr: *const Drafter) taps_mod.Taps {
-        return .{ .f = dr.k.tap, .out = dr.taps_prefill };
+        return .{ .config = dr.config, .f = dr.k.tap, .out = dr.taps_prefill };
     }
 
     /// Where the next verify pass's taps go: this round's next free rows.
     pub fn stepTaps(dr: *const Drafter) taps_mod.Taps {
-        return .{ .f = dr.k.tap, .out = dr.taps_step + dr.cursor * TAP_ROW };
+        return .{ .config = dr.config, .f = dr.k.tap, .out = dr.taps_step + dr.cursor * dr.config.tapBytes() };
     }
 
     /// A new verify round: its windows' taps start at taps_step's first row, the last round's rows retired.
@@ -367,7 +368,7 @@ pub const Drafter = struct {
 
     /// `prompt` for a chunk whose taps start at row `row0` of taps_prefill (several streams' chunks in one pass).
     pub fn promptAt(dr: *Drafter, stream: cuda.Stream, slot: *Slot, row0: usize, start: usize, rows: usize, len: usize) !void {
-        const run = (try promptRun(slot.ring.ptr, dr.taps_prefill + row0 * TAP_ROW, start, rows, len, dr.tap_rows)) orelse return;
+        const run = (try promptRun(dr.config.tapBytes(), slot.ring.ptr, dr.taps_prefill + row0 * dr.config.tapBytes(), start, rows, len, dr.tap_rows)) orelse return;
         try dr.ingest(stream, &.{run});
     }
 
@@ -379,8 +380,8 @@ pub const Drafter = struct {
         if (n > MAX_CTX) return error.DrafterContextTooWide;
         if (overlapOptOn() and runs.len <= MAX_S) {
             var spans: [MAX_S]CopySpan = undefined;
-            for (coalesceRuns(runs, &spans)) |sp| {
-                try block.copy(stream, dr.cin + sp.dst_row * TAP_ROW, sp.taps, sp.n * TAP_ROW);
+            for (coalesceRuns(dr.config.tapBytes(), runs, &spans)) |sp| {
+                try block.copy(stream, dr.cin + sp.dst_row * dr.config.tapBytes(), sp.taps, sp.n * dr.config.tapBytes());
             }
             const half_bytes = MAX_CTX * 8;
             if (dr.h_ingest_ul == null) dr.h_ingest_ul = try cuda.HostBuffer.alloc(dr.d, half_bytes * 2);
@@ -402,7 +403,7 @@ pub const Drafter = struct {
         }
         var row: usize = 0;
         for (runs) |r| {
-            try block.copy(stream, dr.cin + row * TAP_ROW, r.taps, r.n * TAP_ROW);
+            try block.copy(stream, dr.cin + row * dr.config.tapBytes(), r.taps, r.n * dr.config.tapBytes());
             for (0..r.n) |j| {
                 dr.h_cpos[row + j] = r.pos0 + @as(i64, @intCast(j));
                 dr.h_crings[row + j] = r.ring;
@@ -436,7 +437,7 @@ pub const Drafter = struct {
         if (reqs.len > MAX_S) return error.TooManyStreams;
         const stream = e.stream.*;
         var runs: [MAX_S]Run = undefined;
-        const sorted = sort(dr.rounds, dr.taps_step, reqs, &runs, chosen, &dr.lost);
+        const sorted = sort(dr.config.tapBytes(), dr.rounds, dr.taps_step, reqs, &runs, chosen, &dr.lost);
         try dr.ingest(stream, sorted.runs);
         const active = sorted.active;
         if (active.len == 0) return .{};
@@ -533,7 +534,7 @@ pub const Drafter = struct {
         if (lanes.len != slots.len) return error.BadDrafterLane;
         if (lanes.len > MAX_S) return error.TooManyStreams;
         var runs: [MAX_S]Run = undefined;
-        const got = replayRuns(dr.taps_step, lanes, slots, &runs);
+        const got = replayRuns(dr.config.tapBytes(), dr.taps_step, lanes, slots, &runs);
         try dr.ingest(e.stream.*, got);
         var S: usize = 0;
         var p_rows: usize = 1;
@@ -550,25 +551,25 @@ pub const Drafter = struct {
 };
 
 /// Rank 1's context runs for rank 0's lanes, each ring's start set as rank 0 left it: a lane's kept rows at its taps
-pub fn replayRuns(taps_step: u64, lanes: []const frame.Lane, slots: []const *Slot, runs: *[MAX_S]Run) []const Run {
+pub fn replayRuns(tap_bytes: usize, taps_step: u64, lanes: []const frame.Lane, slots: []const *Slot, runs: *[MAX_S]Run) []const Run {
     var n: usize = 0;
     for (lanes, slots) |l, s| {
         s.from = l.from;
         if (l.kept == 0) continue;
-        runs[n] = .{ .ring = s.ring.ptr, .taps = taps_step + @as(u64, l.taps_row) * TAP_ROW, .n = l.kept, .pos0 = l.pos - l.kept };
+        runs[n] = .{ .ring = s.ring.ptr, .taps = taps_step + @as(u64, l.taps_row) * tap_bytes, .n = l.kept, .pos0 = l.pos - l.kept };
         n += 1;
     }
     return runs[0..n];
 }
 
 /// Prompt context retained in the window; cap is the prompt tap buffer's rows.
-pub fn promptRun(ring: u64, taps: u64, start: usize, rows: usize, len: usize, cap: usize) !?Run {
+pub fn promptRun(tap_bytes: usize, ring: u64, taps: u64, start: usize, rows: usize, len: usize, cap: usize) !?Run {
     if (start > len or rows > len - start) return error.BadPromptContext;
     if (rows > cap) return error.DrafterContextTooWide;
     const keep_from = len -| @as(usize, @intCast(WIN));
     if (start + rows <= keep_from) return null;
     const lo = keep_from -| start;
-    return .{ .ring = ring, .taps = taps + lo * TAP_ROW, .n = rows - lo, .pos0 = @intCast(start + lo) };
+    return .{ .ring = ring, .taps = taps + lo * tap_bytes, .n = rows - lo, .pos0 = @intCast(start + lo) };
 }
 
 

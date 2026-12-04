@@ -103,6 +103,10 @@ pub fn mismatch(text: std.json.ObjectMap, quant: ?std.json.ObjectMap) ?[]const u
 
 /// The routing and shared widths `text` names: a supported shape, or the field whose value has none.
 pub fn widthsOf(text: std.json.ObjectMap) widths.Selected {
+    if (given(text, "model_type")) |tag| if (holds(tag, .{ .word = "qwen4_moe_text" })) {
+        checkQwen4(text) catch return .{ .field = "qwen4_moe" };
+        return .{ .widths = widths.qwen4_moe };
+    };
     return widths.select(int(text, "num_experts_per_tok"), int(text, "shared_expert_intermediate_size"), int(text, learned_key) orelse 0);
 }
 
@@ -116,6 +120,41 @@ pub fn geometry(text: std.json.ObjectMap) ?[]const u8 {
         .widths => {},
     }
     return semantics(text);
+}
+
+/// Validate the released MoE FITQ profile before choosing its projection and layer dispatch.
+pub fn checkQwen4(config: std.json.ObjectMap) !void {
+    const g = @import("fitq_roles.zig").qwen4_moe;
+    const fields = .{
+        .{ "num_hidden_layers", 40 },                     .{ "num_experts", 256 },
+        .{ "moe_intermediate_size", 512 },                .{ "hidden_size", g.hidden },
+        .{ "full_attention_interval", 4 },                .{ "num_experts_per_tok", widths.qwen4_moe.top_k },
+        .{ "shared_expert_intermediate_size", g.shared }, .{ "vocab_size", g.vocab },
+        .{ "num_attention_heads", g.q_heads },            .{ "num_key_value_heads", g.kv_heads },
+        .{ "head_dim", g.head_dim },                      .{ "indexer_n_heads", g.index_heads },
+        .{ "indexer_kv_heads", g.index_kv_heads },        .{ "indexer_head_dim", g.index_dim },
+        .{ "linear_key_head_dim", g.key_dim },            .{ "linear_value_head_dim", g.value_dim },
+        .{ "linear_num_key_heads", g.key_heads },         .{ "linear_num_value_heads", g.value_heads },
+        .{ "linear_conv_kernel_dim", gdn.taps },           .{ "indexer_compress_ratio", wt.index_ratio },
+        .{ "hc_count", g.streams },                       .{ "hc_lowrank", g.low },
+    };
+    inline for (fields) |field| {
+        const value = config.get(field[0]) orelse return error.UnsupportedCheckpoint;
+        if (value != .integer or value.integer != field[1]) return error.UnsupportedCheckpoint;
+    }
+    const types = config.get("layer_types") orelse return error.UnsupportedCheckpoint;
+    if (types != .array or types.array.items.len != 40) return error.UnsupportedCheckpoint;
+    for (types.array.items, 0..) |v, i| {
+        if (v != .string or !std.mem.eql(u8, v.string, if (wt.linearLayer(i)) "linear_attention" else "full_attention"))
+            return error.UnsupportedCheckpoint;
+    }
+    const ple_ids = config.get("ple_layer_ids") orelse return error.UnsupportedCheckpoint;
+    if (ple_ids != .array or ple_ids.array.items.len != 1 or ple_ids.array.items[0] != .integer or ple_ids.array.items[0].integer != wt.ple_layer + 1)
+        return error.UnsupportedCheckpoint;
+    if (profileSemantics(config, g.hidden, 40) != null) return error.UnsupportedCheckpoint;
+    const mtp = object(config, "mtp") orelse return error.UnsupportedCheckpoint;
+    if (!holds(mtp.get("hybrid") orelse return error.UnsupportedCheckpoint, .{ .flag = true }))
+        return error.UnsupportedCheckpoint;
 }
 
 /// The weights' format: MLX affine, ModelOpt, TFQ3, or a FITQ folder (its model.fitq says).
@@ -188,12 +227,19 @@ const learned_key = widths.learned_key;
 
 /// The first semantic setting the kernels would ignore: eps, RoPE, gates, activations, layer roles, the head's layer.
 pub fn semantics(text: std.json.ObjectMap) ?[]const u8 {
+    return profileSemantics(text, wt.dims, wt.layers_n);
+}
+
+fn profileSemantics(text: std.json.ObjectMap, hidden: usize, layers: usize) ?[]const u8 {
     const eps = float(given(text, "rms_norm_eps") orelse return "rms_norm_eps") orelse return "rms_norm_eps";
     if (@as(f32, @floatCast(eps)) != wt.eps) return "rms_norm_eps"; // the kernels take eps as fp32
-    for (fixed) |f| if (given(text, f.name)) |v| if (!holds(v, f.value)) return f.name;
+    for (fixed) |f| if (given(text, f.name)) |v| {
+        const want = if (std.mem.eql(u8, f.name, "ple_embed_dim")) @as(@FieldType(Fixed, "value"), .{ .int = @intCast(hidden) }) else f.value;
+        if (!holds(v, want)) return f.name;
+    };
     if (rope(text)) |field| return field;
     if (given(text, "layer_types")) |v| {
-        if (v != .array or v.array.items.len != wt.layers_n) return "layer_types";
+        if (v != .array or v.array.items.len != layers) return "layer_types";
         for (v.array.items, 0..) |kind, i| {
             const want = if (wt.linearLayer(i)) "linear_attention" else "full_attention";
             if (!holds(kind, .{ .word = want })) return "layer_types";
@@ -258,6 +304,12 @@ pub fn select(root: std.json.ObjectMap, fitq: bool) Selected {
     return selectWith(root, fitq, false);
 }
 
+fn qwenField(text: std.json.ObjectMap) ?[]const u8 {
+    if (!holds(text.get("model_type") orelse return "model_type", .{ .word = "qwen4_moe_text" })) return "model_type";
+    checkQwen4(text) catch return "qwen4_moe";
+    return null;
+}
+
 fn selectWith(root: std.json.ObjectMap, fitq: bool, is_tfq3: bool) Selected {
     const text = textOf(root);
     const quant = if (root.get("quantization")) |v| (if (v == .object) v.object else null) else null;
@@ -267,7 +319,7 @@ fn selectWith(root: std.json.ObjectMap, fitq: bool, is_tfq3: bool) Selected {
         .tfq3 => tfq3Mismatch(text, quant),
         .affine => mismatch(text, quant),
         .modelopt => if (qc) |q| modeloptMismatch(text, q) else "quantization",
-        .fitq => if (root.get("quantization") != null) "quantization" else if (root.get("quantization_config") != null) "quantization_config" else geometry(text),
+        .fitq => if (root.get("quantization") != null) "quantization" else if (root.get("quantization_config") != null) "quantization_config" else if (given(root, "model_type") != null and holds(root.get("model_type").?, .{ .word = "qwen4_moe" })) qwenField(text) else geometry(text),
     };
     if (field == null) if (given(root, "tie_word_embeddings")) |v| if (!holds(v, .{ .flag = false })) {
         field = "tie_word_embeddings";

@@ -186,6 +186,7 @@ const partRows = sizes.partRows;
 
 /// Device scratch for chunks of up to `cap` rows.
 pub const Scratch = struct {
+    hidden: usize = wt.dims,
     cap: usize,
     /// A row's expert slots: the checkpoint's top-k and the shared one.
     slots: usize = slots,
@@ -329,10 +330,10 @@ pub const Scratch = struct {
         return s.host.?.bytes[hostAt(s.cap)[4]..][0..lanes_bytes];
     }
     pub fn hostEmb(s: *const Scratch, n: usize) []u16 {
-        return @alignCast(std.mem.bytesAsSlice(u16, s.host.?.bytes[hostAt(s.cap)[2]..][0 .. n * dims * 2]));
+        return @alignCast(std.mem.bytesAsSlice(u16, s.host.?.bytes[hostAt(s.cap)[2]..][0 .. n * s.hidden * 2]));
     }
     pub fn hostXs(s: *const Scratch, n: usize) []f32 {
-        return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (dims / 32) * 4]));
+        return @alignCast(std.mem.bytesAsSlice(f32, s.host.?.bytes[hostAt(s.cap)[3]..][0 .. n * (s.hidden / 32) * 4]));
     }
     /// The staged n-gram history ids, `len` of them (rows x the hash's n - 1).
     pub fn hostHist(s: *const Scratch, len: usize) []i32 {
@@ -373,7 +374,7 @@ pub const Scratch = struct {
 
     pub fn alloc(gpa: std.mem.Allocator, d: *const cuda.Driver, stream: cuda.Stream, cap: usize, z: Sizes) !Scratch {
         const head_rows = z.head_rows;
-        var s: Scratch = .{ .cap = cap, .head_rows = head_rows, .slots = z.slots };
+        var s: Scratch = .{ .cap = cap, .head_rows = head_rows, .slots = z.slots, .hidden = z.hidden };
         errdefer {
             cuda.completion.drain(d, stream, "Flash Next scratch work did not drain before rollback");
             s.free(gpa);
@@ -517,6 +518,7 @@ pub const Lane = struct { seq: SeqState, pos: usize, rows: usize = 1, keep: ?*co
 
 /// The engine's resident weights the pass reads.
 pub const Model = struct {
+    hidden: usize = wt.dims,
     collective: ?*@import("cuda_collective.zig").Collective = null,
     /// Two cards split by heads (FITQ files): the exchanges each layer and the head make (null: one card, or NCCL).
     tp2: ?*@import("cuda_tp2.zig").Tp2 = null,
@@ -555,9 +557,10 @@ pub const Gather = struct {
             return;
         }
         if (gather_lanes.early(g)) return;
+        const width = g.ngram.width();
         var row0: usize = 0;
         for (g.lanes) |l| {
-            g.ngram.rows(l.seq.history[0..], g.ids[row0..][0..l.rows], g.emb[row0 * dims ..][0 .. l.rows * dims], g.xs[row0 * (dims / 32) ..][0 .. l.rows * (dims / 32)]) catch |err| {
+            g.ngram.rows(l.seq.history[0..], g.ids[row0..][0..l.rows], g.emb[row0 * width ..][0 .. l.rows * width], g.xs[row0 * (width / 32) ..][0 .. l.rows * (width / 32)]) catch |err| {
                 g.failed = err;
                 return;
             };

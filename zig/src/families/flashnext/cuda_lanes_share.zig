@@ -215,13 +215,19 @@ pub fn Steps(comptime Cuda: type, comptime Tri: type) type {
                         var nr_in: usize = 0;
                         var ingest_err: ?anyerror = null;
                         if (la.draft != null and ka.kept > 0) {
-                            if (@import("dflash.zig").promptRun(la.slot.?.ring.ptr, dr.taps_prefill, ata + ka.skip, ka.kept, idsa.len, dr.tap_rows)) |opt| {
-                                if (opt) |run| { runs[nr_in] = run; nr_in += 1; }
+                            if (@import("dflash.zig").promptRun(dr.config.tapBytes(), la.slot.?.ring.ptr, dr.taps_prefill, ata + ka.skip, ka.kept, idsa.len, dr.tap_rows)) |opt| {
+                                if (opt) |run| {
+                                    runs[nr_in] = run;
+                                    nr_in += 1;
+                                }
                             } else |err| ingest_err = err;
                         }
                         if (ingest_err == null and lb.draft != null and kb.kept > 0) {
-                            if (@import("dflash.zig").promptRun(lb.slot.?.ring.ptr, dr.taps_prefill + ka.kept * @import("dflash.zig").TAP_ROW, atb + kb.skip, kb.kept, idsb.len, dr.tap_rows)) |opt| {
-                                if (opt) |run| { runs[nr_in] = run; nr_in += 1; }
+                            if (@import("dflash.zig").promptRun(dr.config.tapBytes(), lb.slot.?.ring.ptr, dr.taps_prefill + ka.kept * dr.config.tapBytes(), atb + kb.skip, kb.kept, idsb.len, dr.tap_rows)) |opt| {
+                                if (opt) |run| {
+                                    runs[nr_in] = run;
+                                    nr_in += 1;
+                                }
                             } else |err| ingest_err = err;
                         }
                         if (ingest_err == null and nr_in > 0) {
@@ -300,8 +306,11 @@ pub fn Steps(comptime Cuda: type, comptime Tri: type) type {
                 for (parts[0..np], who[0..np], starts[0..np]) |p, i, at| {
                     const l = try self.lane(ss[i]);
                     if (ingest_err == null and l.draft != null and p.ids.len > 0) {
-                        if (@import("dflash.zig").promptRun(l.slot.?.ring.ptr, dr.taps_prefill + row0 * @import("dflash.zig").TAP_ROW, at, p.ids.len, ss[i].prompt().len, dr.tap_rows)) |opt| {
-                            if (opt) |run| { runs[nr_in] = run; nr_in += 1; }
+                        if (@import("dflash.zig").promptRun(dr.config.tapBytes(), l.slot.?.ring.ptr, dr.taps_prefill + row0 * dr.config.tapBytes(), at, p.ids.len, ss[i].prompt().len, dr.tap_rows)) |opt| {
+                            if (opt) |run| {
+                                runs[nr_in] = run;
+                                nr_in += 1;
+                            }
                         } else |err| ingest_err = err;
                     }
                     row0 += p.ids.len;

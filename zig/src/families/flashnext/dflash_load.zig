@@ -7,10 +7,9 @@ const fm = @import("cuda_fitq_matrix.zig");
 const fp = @import("cuda_fitq_proj.zig");
 const wt = @import("cuda_prompt_wt.zig");
 const taps_mod = @import("dflash_taps.zig");
+const configs = @import("dflash2_config.zig");
 const df = @import("dflash.zig");
 const D = df.D;
-const KVW = df.KVW;
-const FF = df.FF;
 const Drafter = df.Drafter;
 
 const Ent = struct { off: u64, n: u64 };
@@ -154,18 +153,19 @@ fn layerName(b: *[96]u8, li: usize, s: []const u8) ![]const u8 {
 
 /// Device bytes of the drafter's weights (bf16) and scratch beside a `tap_rows`-row prompt chunk, before loading. A
 pub fn deviceBytes(tap_rows: usize) u64 {
-    return weightBytes() + scratchBytes(tap_rows);
+    return weightBytes(.{}) + scratchBytes(tap_rows);
 }
 
-fn weightBytes() u64 {
-    const lin_elems: u64 = df.QKV * D + 2 * KVW * D + D * df.QW + 2 * FF * D + D * FF + 2 * df.PROJ * D;
-    return df.LAYERS * lin_elems * 2 + 5 * D * D * 2 + df.RANK * D * 2 + exactBytes();
+fn weightBytes(cfg: configs.Config) u64 {
+    const hidden: u64 = cfg.hidden;
+    const lin_elems = (cfg.fusedWidth() + 2 * cfg.kvWidth() + cfg.queryWidth() + 3 * cfg.intermediate + 2 * cfg.convWidth()) * hidden;
+    return cfg.layers * lin_elems * 2 + cfg.tapWidth() * hidden * 2 + cfg.rank * hidden * 2 + exactBytes(cfg);
 }
 
-/// The norms' and conv base kernels' device bytes: a FITQ drafter's whole weight buffer (its linears are the kit's).
-fn exactBytes() u64 {
-    const small: u64 = 2 * D * 2 + 2 * 128 * 2 + 2 * 2 * 2 * D * 2 + 16 * 256;
-    return df.LAYERS * small + 2 * D * 2 + 64 * 256;
+fn exactBytes(cfg: configs.Config) u64 {
+    const hidden: u64 = cfg.hidden;
+    const small = 2 * hidden * 2 + 2 * cfg.head_dim * 2 + 2 * 2 * 2 * hidden * 2 + 16 * 256;
+    return cfg.layers * small + 2 * hidden * 2 + 64 * 256;
 }
 
 /// Rows at most one drafter linear runs: an ingest's (a prompt chunk's rows kept in the window, or a round's verify row
@@ -241,7 +241,6 @@ fn gib(n: u64) f64 {
 
 /// The drafter from `dir`: config.json beside model.safetensors (bf16) or model.fitq (FITQ, written for the served
 pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *const cuda.Context, stream: cuda.Stream, dir: []const u8, tap_rows: usize, target: ?core.fitq.Target, store: ?*wt.Store, tp_rank: usize) !*Drafter {
-    _ = store;
     _ = tp_rank;
     const log_rounds = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DFLASH2_LOG", 0);
     const tip = !true;
@@ -249,7 +248,11 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     const plain_context = try @import("sys").environment.read(usize, "TF_FLASHNEXT_DFLASH2_PLAIN_CONTEXT", df.plain_context);
     const mma = true;
     const head64 = true;
-    try checkConfig(gpa, io, dir);
+    const qwen = if (store) |st| st.isQwen4Moe() else if (target) |t| std.mem.eql(u8, t.modelType() orelse "", "qwen4_moe") else false;
+    const cfg: configs.Config = if (qwen) try readConfig(gpa, io, dir, configs.qwen4_moe) else blk: {
+        try checkConfig(gpa, io, dir);
+        break :blk .{};
+    };
     var fitq_file: ?core.fitq.File = if (try fitqFolder(io, dir)) try openFitq(gpa, io, dir, target) else null;
     defer if (fitq_file) |*f| f.close(io);
     const coded = fitq_file != null;
@@ -273,17 +276,17 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
         if (try file.readPositionalAll(io, text, 8) != hlen) return error.BadDrafterHeader;
         try addEntries(names.allocator(), text, size - 8 - hlen, &ents);
     }
-    var wbuf = try cuda.DeviceBuffer.alloc(d, if (coded) exactBytes() else weightBytes());
+    var wbuf = try cuda.DeviceBuffer.alloc(d, if (coded) exactBytes(cfg) else weightBytes(cfg));
     errdefer wbuf.free();
-    var tmp: ?cuda.DeviceBuffer = if (coded) null else try cuda.DeviceBuffer.alloc(d, 2 * FF * D * 2); // the largest li
+    var tmp: ?cuda.DeviceBuffer = if (coded) null else try cuda.DeviceBuffer.alloc(d, 2 * cfg.intermediate * cfg.hidden * 2); // the largest li
     defer if (tmp) |*t| t.free();
-    var module = try cuda.Module.load(d, cuda.kernels.flashnext_dflash);
+    var module = try cuda.Module.load(d, if (cfg.causal) cuda.kernels.qwen4_moe_dflash else cuda.kernels.flashnext_dflash);
     errdefer module.unload();
     var mm_module = try cuda.Module.load(d, cuda.kernels.glm_mm);
     errdefer mm_module.unload();
     const dr = try gpa.create(Drafter);
     errdefer gpa.destroy(dr);
-    dr.* = .{ .gpa = gpa, .d = d, .module = module, .mm_module = mm_module, .k = try df.Kernels.load(module), .mk = try mm.Kernels.load(mm_module, ctx), .weights = wbuf, .tap_rows = tap_rows, .tip = tip, .mma = mma and !tip, .head64 = head64 and !tip };
+    dr.* = .{ .config = cfg, .gpa = gpa, .d = d, .module = module, .mm_module = mm_module, .k = try df.Kernels.load(module), .mk = try mm.Kernels.load(mm_module, ctx), .weights = wbuf, .tap_rows = tap_rows, .tip = tip, .mma = mma and !tip, .head64 = head64 and !tip };
     dr.mk.tip = tip;
     if (coded) dr.kit = try fp.Kit.init(gpa, d, stream);
     errdefer if (dr.kit) |kit| kit.deinit(gpa);
@@ -294,30 +297,30 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     defer l.buf.deinit(gpa);
     var nb: [4][96]u8 = undefined;
     for (&dr.layers, 0..) |*lw, i| {
-        lw.in_norm = try l.raw(try layerName(&nb[0], i, "input_layernorm.weight"), D * 2);
-        lw.post_norm = try l.raw(try layerName(&nb[0], i, "post_attention_layernorm.weight"), D * 2);
+        lw.in_norm = try l.raw(try layerName(&nb[0], i, "input_layernorm.weight"), cfg.hidden * 2);
+        lw.post_norm = try l.raw(try layerName(&nb[0], i, "post_attention_layernorm.weight"), cfg.hidden * 2);
         lw.qn = try l.raw(try layerName(&nb[0], i, "self_attn.q_norm.weight"), 128 * 2);
         lw.kn = try l.raw(try layerName(&nb[0], i, "self_attn.k_norm.weight"), 128 * 2);
-        lw.a_base = try l.raw(try layerName(&nb[0], i, "attention_conv.base_kernel"), 2 * 2 * D * 2);
-        lw.m_base = try l.raw(try layerName(&nb[0], i, "mlp_conv.base_kernel"), 2 * 2 * D * 2);
+        lw.a_base = try l.raw(try layerName(&nb[0], i, "attention_conv.base_kernel"), 2 * 2 * cfg.hidden * 2);
+        lw.m_base = try l.raw(try layerName(&nb[0], i, "mlp_conv.base_kernel"), 2 * 2 * cfg.hidden * 2);
         const q = try layerName(&nb[1], i, "self_attn.q_proj.weight");
         const kq = try layerName(&nb[2], i, "self_attn.k_proj.weight");
         const v = try layerName(&nb[3], i, "self_attn.v_proj.weight");
-        lw.qkv = try l.linear(&.{ q, kq, v }, &.{ df.QW, KVW, KVW }, D);
+        lw.qkv = try l.linear(&.{ q, kq, v }, &.{ cfg.queryWidth(), cfg.kvWidth(), cfg.kvWidth() }, cfg.hidden);
         lw.kv = switch (lw.qkv) {
-            .bf16 => try l.linear(&.{ kq, v }, &.{ KVW, KVW }, D),
+            .bf16 => try l.linear(&.{ kq, v }, &.{ cfg.kvWidth(), cfg.kvWidth() }, cfg.hidden),
             .fitq => |f| .{ .fitq = try f.from(1) }, // q | k | v's own k and v matrices
         };
-        lw.o = try l.linear(&.{try layerName(&nb[1], i, "self_attn.o_proj.weight")}, &.{D}, df.QW);
-        lw.gu = try l.linear(&.{ try layerName(&nb[1], i, "mlp.gate_proj.weight"), try layerName(&nb[2], i, "mlp.up_proj.weight") }, &.{ FF, FF }, D);
-        lw.down = try l.linear(&.{try layerName(&nb[1], i, "mlp.down_proj.weight")}, &.{D}, FF);
-        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{df.PROJ}, D);
-        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{df.PROJ}, D);
+        lw.o = try l.linear(&.{try layerName(&nb[1], i, "self_attn.o_proj.weight")}, &.{cfg.hidden}, cfg.queryWidth());
+        lw.gu = try l.linear(&.{ try layerName(&nb[1], i, "mlp.gate_proj.weight"), try layerName(&nb[2], i, "mlp.up_proj.weight") }, &.{ cfg.intermediate, cfg.intermediate }, cfg.hidden);
+        lw.down = try l.linear(&.{try layerName(&nb[1], i, "mlp.down_proj.weight")}, &.{cfg.hidden}, cfg.intermediate);
+        lw.a_proj = try l.linear(&.{try layerName(&nb[1], i, "attention_conv.kernel_projection.weight")}, &.{cfg.convWidth()}, cfg.hidden);
+        lw.m_proj = try l.linear(&.{try layerName(&nb[1], i, "mlp_conv.kernel_projection.weight")}, &.{cfg.convWidth()}, cfg.hidden);
     }
-    dr.fc = try l.linear(&.{"fc.weight"}, &.{D}, 5 * D);
-    dr.hproj = try l.linear(&.{"candidate_selector.hidden_projection.weight"}, &.{df.RANK}, D);
-    dr.hnorm = try l.raw("hidden_norm.weight", D * 2);
-    dr.norm = try l.raw("norm.weight", D * 2);
+    dr.fc = try l.linear(&.{"fc.weight"}, &.{cfg.hidden}, 5 * cfg.hidden);
+    dr.hproj = try l.linear(&.{"candidate_selector.hidden_projection.weight"}, &.{df.RANK}, cfg.hidden);
+    dr.hnorm = try l.raw("hidden_norm.weight", cfg.hidden * 2);
+    dr.norm = try l.raw("norm.weight", cfg.hidden * 2);
     dr.pred = try gpa.alloc(u16, df.VOCAB * df.RANK);
     errdefer gpa.free(dr.pred);
     @memcpy(std.mem.sliceAsBytes(dr.pred), try l.read("candidate_selector.predecessor_codebook", df.VOCAB * df.RANK * 2));
@@ -331,7 +334,7 @@ pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, ctx: *con
     try carve(dr, d);
     errdefer dr.scratch.free();
     if (dr.kit) |kit| try planKit(gpa, d, dr, kit);
-    dr.p5 = try @import("dflash_p5.zig").State.init(gpa, d, dr);
+    dr.p5 = if (cfg.causal) null else try @import("dflash_p5.zig").State.init(gpa, d, dr);
     errdefer if (dr.p5) |p| p.deinit(gpa);
     dr.h_cpos = try gpa.alloc(i64, df.MAX_CTX);
     errdefer gpa.free(dr.h_cpos);
@@ -391,36 +394,36 @@ fn partBytes(dr: *const Drafter) u64 {
 const chunks: u64 = (df.VOCAB + 4095) / 4096;
 
 /// The scratch's pieces by name and bytes, `part` the linears' K-slice partials.
-fn fields(tap_rows: u64, part: u64) [33]struct { []const u8, u64 } {
+fn fields(cfg: configs.Config, tap_rows: u64, part: u64) [33]struct { []const u8, u64 } {
     const M: u64 = df.MAX_M;
     const C: u64 = df.MAX_CTX;
     return .{
-        .{ "x", M * D * 2 },                        .{ "y", M * D * 2 },                 .{ "y2", M * D * 2 },                .{ "dyn", M * df.PROJ * 2 },
-        .{ "qkv", M * df.QKV * 2 },                 .{ "q", M * df.QW * 2 },             .{ "kb", M * KVW * 2 },              .{ "vb", M * KVW * 2 },
-        .{ "att", M * df.QW * 2 },                  .{ "a", M * D * 2 },                 .{ "gu", M * 2 * FF * 2 },           .{ "act", M * FF * 2 },
-        .{ "g", M * df.RANK * 4 },                  .{ "logits", M * df.VOCAB * 2 },     .{ "part", part },                   .{ "cin", C * df.TAP_ROW },
-        .{ "c1", C * D * 2 },                       .{ "ctx", C * D * 2 },               .{ "ckv", C * 2 * KVW * 2 },         .{ "taps_step", df.STEP_ROWS * df.TAP_ROW },
-        .{ "taps_prefill", tap_rows * df.TAP_ROW }, .{ "ids", M * 4 },                   .{ "bpos", M * 4 },                  .{ "rings", df.MAX_S * 8 },
-        .{ "starts", df.MAX_S * 8 },                .{ "froms", df.MAX_S * 8 },          .{ "cpos", C * 8 },                  .{ "crings", C * 8 },
-        .{ "gtk", M * df.CW * 4 },                  .{ "pv", M * chunks * df.TOPK * 4 }, .{ "pi", M * chunks * df.TOPK * 4 }, .{ "pm", M * df.QH * df.CH * 4 },
-        .{ "pl", M * df.QH * df.CH * 4 },
+        .{ "x", M * cfg.hidden * 2 },                   .{ "y", M * cfg.hidden * 2 },        .{ "y2", M * cfg.hidden * 2 },           .{ "dyn", M * cfg.convWidth() * 2 },
+        .{ "qkv", M * cfg.fusedWidth() * 2 },           .{ "q", M * cfg.queryWidth() * 2 },  .{ "kb", M * cfg.kvWidth() * 2 },        .{ "vb", M * cfg.kvWidth() * 2 },
+        .{ "att", M * cfg.queryWidth() * 2 },           .{ "a", M * cfg.hidden * 2 },        .{ "gu", M * 2 * cfg.intermediate * 2 }, .{ "act", M * cfg.intermediate * 2 },
+        .{ "g", M * df.RANK * 4 },                      .{ "logits", M * df.VOCAB * 2 },     .{ "part", part },                       .{ "cin", C * cfg.tapBytes() },
+        .{ "c1", C * cfg.hidden * 2 },                  .{ "ctx", C * cfg.hidden * 2 },      .{ "ckv", C * 2 * cfg.kvWidth() * 2 },   .{ "taps_step", df.STEP_ROWS * cfg.tapBytes() },
+        .{ "taps_prefill", tap_rows * cfg.tapBytes() }, .{ "ids", M * 4 },                   .{ "bpos", M * 4 },                      .{ "rings", df.MAX_S * 8 },
+        .{ "starts", df.MAX_S * 8 },                    .{ "froms", df.MAX_S * 8 },          .{ "cpos", C * 8 },                      .{ "crings", C * 8 },
+        .{ "gtk", M * df.CW * 4 },                      .{ "pv", M * chunks * df.TOPK * 4 }, .{ "pi", M * chunks * df.TOPK * 4 },     .{ "pm", M * cfg.heads * df.CH * 4 },
+        .{ "pl", M * cfg.heads * df.CH * 4 },
     };
 }
 
-fn pacc() u64 {
-    return df.MAX_M * df.QH * df.CH * df.HD * 4;
+fn pacc(cfg: configs.Config) u64 {
+    return @as(u64, df.MAX_M) * cfg.heads * df.CH * df.HD * 4;
 }
 
 /// Bytes of the scratch beside `tap_rows` prompt rows (the K-slice partials at their largest: fc's 8 slices of 127 rows
 pub fn scratchBytes(tap_rows: usize) u64 {
     var at: u64 = 0;
-    for (fields(tap_rows, 8 * 128 * D * 4)) |f| at += std.mem.alignForward(u64, f[1], 256);
-    return at + pacc();
+    for (fields(.{}, tap_rows, 8 * 128 * D * 4)) |f| at += std.mem.alignForward(u64, f[1], 256);
+    return at + pacc(.{});
 }
 
 /// The drafter's scratch, every field one carved piece of one buffer.
 fn carve(dr: *Drafter, d: *const cuda.Driver) !void {
-    const fs = fields(dr.tap_rows, partBytes(dr));
+    const fs = fields(dr.config, dr.tap_rows, partBytes(dr));
     var offs: [fs.len + 1]u64 = undefined;
     var at: u64 = 0;
     for (fs, 0..) |f, i| {
@@ -428,7 +431,7 @@ fn carve(dr: *Drafter, d: *const cuda.Driver) !void {
         at += std.mem.alignForward(u64, f[1], 256);
     }
     offs[fs.len] = at;
-    at += pacc();
+    at += pacc(dr.config);
     dr.scratch = try cuda.DeviceBuffer.alloc(d, at);
     errdefer dr.scratch.free();
     inline for (comptime fieldNames(), 0..) |name, i| @field(dr, name) = dr.scratch.ptr + offs[i];
@@ -440,6 +443,7 @@ fn fieldNames() [33][]const u8 {
     return .{ "x", "y", "y2", "dyn", "qkv", "q", "kb", "vb", "att", "a", "gu", "act", "g", "logits", "part", "cin", "c1", "ctx", "ckv", "taps_step", "taps_prefill", "ids", "bpos", "rings", "starts", "froms", "cpos", "crings", "gtk", "pv", "pi", "pm", "pl" };
 }
 
+/// The drafter's config.json against the shapes this engine is built for (incoai/Qwen3.8-Flash-Next-DFlash2's).
 /// The drafter's config.json against the shapes this engine is built for (incoai/Qwen3.8-Flash-Next-DFlash2's).
 pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
@@ -455,7 +459,7 @@ pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     const dc = dcv.object;
     const want = [_]struct { std.json.ObjectMap, []const u8, i64 }{
         .{ o, "hidden_size", D },          .{ o, "num_hidden_layers", df.LAYERS }, .{ o, "num_attention_heads", df.QH },
-        .{ o, "num_key_value_heads", 8 },  .{ o, "head_dim", df.HD },              .{ o, "intermediate_size", FF },
+        .{ o, "num_key_value_heads", 8 },  .{ o, "head_dim", df.HD },              .{ o, "intermediate_size", df.FF },
         .{ o, "vocab_size", df.VOCAB },    .{ o, "sliding_window", df.WIN },       .{ dc, "block_size", df.BLOCK },
         .{ dc, "mask_token_id", df.MASK }, .{ dc, "selector_top_k", df.TOPK },     .{ dc, "selector_rank", df.RANK },
         .{ dc, "conv_kernel_size", 2 },    .{ dc, "conv_group_size", 16 },
@@ -472,10 +476,18 @@ pub fn checkConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !void {
     for (taps.array.items, taps_mod.layers) |t, l| if (t != .integer or t.integer != l) return error.DrafterConfigUnexpected;
 }
 
+fn readConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, target: configs.Config) !configs.Config {
+    const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
+    defer gpa.free(path);
+    const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
+    defer gpa.free(text);
+    return configs.parseForTarget(gpa, text, target);
+}
+
 test "the scratch's names and sizes line up, and the published config is the one checked" {
-    try std.testing.expectEqual(fieldNames().len, fields(1, 0).len);
-    for (fieldNames(), fields(1, 0)) |n, f| try std.testing.expectEqualStrings(n, f[0]);
-    try std.testing.expect(weightBytes() < 1200 << 20);
+    try std.testing.expectEqual(fieldNames().len, fields(.{}, 1, 0).len);
+    for (fieldNames(), fields(.{}, 1, 0)) |n, f| try std.testing.expectEqualStrings(n, f[0]);
+    try std.testing.expect(weightBytes(.{}) < 1200 << 20);
 }
 
 test "a FITQ drafter's kit takes every row count its calls run" {
@@ -483,5 +495,5 @@ test "a FITQ drafter's kit takes every row count its calls run" {
     try std.testing.expectEqual(@as(usize, 1536), fitqRows(1536));
     try std.testing.expectEqual(@as(usize, df.MAX_CTX), fitqRows(8192)); // ingest refuses more than MAX_CTX
     try std.testing.expect(fitqRows(1) >= df.MAX_M);
-    try std.testing.expect(exactBytes() < weightBytes());
+    try std.testing.expect(exactBytes(.{}) < weightBytes(.{}));
 }

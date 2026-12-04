@@ -21,7 +21,7 @@ pub fn kvBytes(cap: usize, h: Heads) usize {
 
 /// Device bytes `Engine.newSeq(cap)` allocates at heads `h`: sizes.seqBytes with kv8's keys and values.
 pub fn seqBytes(cap: usize, h: Heads) usize {
-    return sizes.seqBytes(cap, h) - 2 * attn_n * (sizes.kvBytes(cap, h) - kvBytes(cap, h));
+    return sizes.seqBytes(cap, h) - 2 * h.fullLayers() * (sizes.kvBytes(cap, h) - kvBytes(cap, h));
 }
 
 /// Contiguous storage or the page diagnostic's rounded arena and table (kv8 never runs on pages).
@@ -62,13 +62,13 @@ pub fn seqOn(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
     // One rollback owns every published array, and drains before releasing any destination.
     errdefer seq.deinit(gpa);
     seq.logits = try gpa.alloc(u8, vocab * 2);
-    seq.conv = try prompt.zeros(gpa, driver, stream, linear_n, sizes.convBytes(h));
-    seq.state = try prompt.zeros(gpa, driver, stream, linear_n, sizes.stateBytes(h));
-    seq.kc = if (seq.paged) |*p| try p.views(gpa, driver, .key) else try prompt.zeros(gpa, driver, stream, attn_n, kvBytes(cap, h));
-    seq.vc = if (seq.paged) |*p| try p.views(gpa, driver, .value) else try prompt.zeros(gpa, driver, stream, attn_n, kvBytes(cap, h));
-    seq.ikc = if (seq.paged) |*p| try p.views(gpa, driver, .index) else try prompt.zeros(gpa, driver, stream, attn_n, sizes.indexBytes(cap));
-    seq.pooled = if (seq.paged) |*p| try p.views(gpa, driver, .pooled) else try prompt.zeros(gpa, driver, stream, attn_n, sizes.pooledBytes(cap));
-    seq.tail = try cuda.DeviceBuffer.alloc(driver, ple_tail_n * wide * 2);
+    seq.conv = try prompt.zeros(gpa, driver, stream, h.linearLayers(), sizes.convBytes(h));
+    seq.state = try prompt.zeros(gpa, driver, stream, h.linearLayers(), sizes.stateBytes(h));
+    seq.kc = if (seq.paged) |*p| try p.views(gpa, driver, .key) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), kvBytes(cap, h));
+    seq.vc = if (seq.paged) |*p| try p.views(gpa, driver, .value) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), kvBytes(cap, h));
+    seq.ikc = if (seq.paged) |*p| try p.views(gpa, driver, .index) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), sizes.indexBytes(cap));
+    seq.pooled = if (seq.paged) |*p| try p.views(gpa, driver, .pooled) else try prompt.zeros(gpa, driver, stream, h.fullLayers(), sizes.pooledBytes(cap));
+    seq.tail = try cuda.DeviceBuffer.alloc(driver, ple_tail_n * h.wide() * 2);
     try seq.tail.fill8(0, stream.handle);
     return seq;
 }
@@ -76,13 +76,13 @@ pub fn seqOn(gpa: std.mem.Allocator, driver: *cuda.Driver, stream: cuda.Stream, 
 /// A sequence's fixed-size buffers in one block (newSeqIn) at heads `h`: its conv windows, states and n-gram tail.
 pub fn seqPartsBytes(h: Heads) usize {
     const a = std.mem.alignForward;
-    return linear_n * a(usize, sizes.convBytes(h), 256) + linear_n * a(usize, sizes.stateBytes(h), 256) + a(usize, ple_tail_n * wide * 2, 256);
+    return h.linearLayers() * a(usize, sizes.convBytes(h), 256) + h.linearLayers() * a(usize, sizes.stateBytes(h), 256) + a(usize, ple_tail_n * h.wide() * 2, 256);
 }
 
 /// A sequence's attention caches in one block (newSeqBlocks) for `cap` tokens at heads `h`: kc, vc, ikc and pooled.
 pub fn kvBlockBytes(cap: usize, h: Heads) usize {
     const a = std.mem.alignForward;
-    return attn_n * (2 * a(usize, kvBytes(cap, h), 256) + a(usize, sizes.indexBytes(cap), 256) + a(usize, sizes.pooledBytes(cap), 256));
+    return h.fullLayers() * (2 * a(usize, kvBytes(cap, h), 256) + a(usize, sizes.indexBytes(cap), 256) + a(usize, sizes.pooledBytes(cap), 256));
 }
 
 /// `n` borrowed views of `len` bytes from `p` on, 256-byte aligned (the block stays its owner's).
@@ -124,13 +124,13 @@ pub fn newSeqIn(e: *Engine, cap: usize, block: cuda.DeviceBuffer) !Seq {
     seq.logits = try e.gpa.alloc(u8, vocab * 2);
     try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(block.ptr, 0, seqPartsBytes(e.heads), e.stream.handle), "cuMemsetD8Async");
     var at = block.ptr;
-    seq.conv = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.convBytes(e.heads));
-    seq.state = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.stateBytes(e.heads));
-    seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
-    seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, kvBytes(cap, e.heads));
-    seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, kvBytes(cap, e.heads));
-    seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.indexBytes(cap));
-    seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, attn_n, sizes.pooledBytes(cap));
+    seq.conv = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.convBytes(e.heads));
+    seq.state = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.stateBytes(e.heads));
+    seq.tail = viewAt(e.driver, &at, ple_tail_n * e.heads.wide() * 2);
+    seq.kc = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), kvBytes(cap, e.heads));
+    seq.vc = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), kvBytes(cap, e.heads));
+    seq.ikc = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), sizes.indexBytes(cap));
+    seq.pooled = try prompt.zeros(e.gpa, e.driver, e.stream.*, e.heads.fullLayers(), sizes.pooledBytes(cap));
     return seq;
 }
 
@@ -163,15 +163,15 @@ pub fn newSeqBlocks(e: *Engine, cap: usize, block: cuda.DeviceBuffer, kv_block: 
     try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(block.ptr, 0, parts_len, e.stream.handle), "cuMemsetD8Async");
     try e.stream.d.check(e.stream.d.api.cuMemsetD8Async(kv_block.ptr, 0, kv_len, e.stream.handle), "cuMemsetD8Async");
     var at = block.ptr;
-    seq.conv = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.convBytes(e.heads));
-    seq.state = try viewsAt(e.gpa, e.driver, &at, linear_n, sizes.stateBytes(e.heads));
-    seq.tail = viewAt(e.driver, &at, ple_tail_n * wide * 2);
+    seq.conv = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.convBytes(e.heads));
+    seq.state = try viewsAt(e.gpa, e.driver, &at, e.heads.linearLayers(), sizes.stateBytes(e.heads));
+    seq.tail = viewAt(e.driver, &at, ple_tail_n * e.heads.wide() * 2);
     std.debug.assert(at - block.ptr == parts_len);
     var kat = kv_block.ptr;
-    seq.kc = try viewsAt(e.gpa, e.driver, &kat, attn_n, kvBytes(cap, e.heads));
-    seq.vc = try viewsAt(e.gpa, e.driver, &kat, attn_n, kvBytes(cap, e.heads));
-    seq.ikc = try viewsAt(e.gpa, e.driver, &kat, attn_n, sizes.indexBytes(cap));
-    seq.pooled = try viewsAt(e.gpa, e.driver, &kat, attn_n, sizes.pooledBytes(cap));
+    seq.kc = try viewsAt(e.gpa, e.driver, &kat, e.heads.fullLayers(), kvBytes(cap, e.heads));
+    seq.vc = try viewsAt(e.gpa, e.driver, &kat, e.heads.fullLayers(), kvBytes(cap, e.heads));
+    seq.ikc = try viewsAt(e.gpa, e.driver, &kat, e.heads.fullLayers(), sizes.indexBytes(cap));
+    seq.pooled = try viewsAt(e.gpa, e.driver, &kat, e.heads.fullLayers(), sizes.pooledBytes(cap));
     std.debug.assert(kat - kv_block.ptr == kv_len);
     return seq;
 }

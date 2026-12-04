@@ -27,14 +27,14 @@ const MAX_S = df.MAX_S;
 const sort = df.sort;
 
 test "a prompt keeps only its last window's rows in the drafter's context" {
-    try std.testing.expectEqual(@as(?Run, null), try promptRun(1, 0, 0, 100, 3000, 4096));
-    const r = (try promptRun(1, 0, 900, 200, 3000, 4096)).?;
+    try std.testing.expectEqual(@as(?Run, null), try promptRun(df.TAP_ROW, 1, 0, 0, 100, 3000, 4096));
+    const r = (try promptRun(df.TAP_ROW, 1, 0, 900, 200, 3000, 4096)).?;
     try std.testing.expectEqual(@as(usize, 148), r.n); // rows 952..1099 of 3000: past 3000 - 2048
     try std.testing.expectEqual(@as(i64, 952), r.pos0);
     try std.testing.expectEqual(@as(u64, 52 * TAP_ROW), r.taps);
-    const all = (try promptRun(1, 0, 0, 500, 500, 4096)).?;
+    const all = (try promptRun(df.TAP_ROW, 1, 0, 0, 500, 500, 4096)).?;
     try std.testing.expectEqual(@as(usize, 500), all.n);
-    try std.testing.expectError(error.DrafterContextTooWide, promptRun(1, 0, 0, 5000, 5000, 4096));
+    try std.testing.expectError(error.DrafterContextTooWide, promptRun(df.TAP_ROW, 1, 0, 0, 5000, 5000, 4096));
 }
 
 test "the plain rule: enough streams at a long enough mean context draft none, and 0 turns it off" {
@@ -70,7 +70,7 @@ test "a plain round's request feeds its context and stays out of the block pass"
     var runs: [MAX_S]Run = undefined;
     var active: [MAX_S]Req = undefined;
     var lost: u64 = 0;
-    const got = sort(5, 0x10_0000, &reqs, &runs, &active, &lost);
+    const got = sort(df.TAP_ROW, 5, 0x10_0000, &reqs, &runs, &active, &lost);
     // the plain request's kept row still goes into its ring
     try std.testing.expectEqual(@as(usize, 1), got.runs.len);
     try std.testing.expectEqual(Run{ .ring = 0x1000, .taps = 0x10_0000 + 3 * TAP_ROW, .n = 1, .pos0 = 100 }, got.runs[0]);
@@ -86,7 +86,7 @@ test "a plain round's request feeds its context and stays out of the block pass"
     var plain = reqs;
     for (&plain) |*q| q.propose = false;
     slots[1].v_step = 5;
-    const none = sort(5, 0x10_0000, &plain, &runs, &active, &lost);
+    const none = sort(df.TAP_ROW, 5, 0x10_0000, &plain, &runs, &active, &lost);
     try std.testing.expectEqual(@as(usize, 0), none.active.len);
     try std.testing.expectEqual(@as(usize, 2), none.runs.len);
     try std.testing.expectEqual(@as(u64, 1), lost);
@@ -245,7 +245,7 @@ test "B3 coalesceRuns merges contiguous tap spans and separates gaps" {
         .{ .ring = 0x4000, .taps = 0x100000 + 11 * TAP_ROW, .n = 5, .pos0 = 40 },
     };
     var out: [MAX_S]df.CopySpan = undefined;
-    const spans = df.coalesceRuns(&runs, &out);
+    const spans = df.coalesceRuns(df.TAP_ROW, &runs, &out);
     try std.testing.expectEqual(@as(usize, 2), spans.len);
     try std.testing.expectEqual(df.CopySpan{ .dst_row = 0, .taps = 0x100000, .n = 7 }, spans[0]);
     try std.testing.expectEqual(df.CopySpan{ .dst_row = 7, .taps = 0x100000 + 9 * TAP_ROW, .n = 7 }, spans[1]);

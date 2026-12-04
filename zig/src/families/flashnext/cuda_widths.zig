@@ -20,6 +20,8 @@ pub const Widths = struct {
 /// The shape the cuda_prompt_wt.zig constants hold: top-10 routing and a 640-wide shared expert.
 pub const default: Widths = .{ .top_k = wt.slots - 1, .shared = wt.moe_w };
 
+pub const qwen4_moe: Widths = .{ .top_k = 8, .shared = @import("fitq_roles.zig").qwen4_moe.shared };
+
 /// Every shape the CUDA path serves: the default, and top-5 routing with a 1280-wide shared expert.
 pub const supported = [_]Widths{ default, .{ .top_k = 5, .shared = 2 * wt.moe_w } };
 

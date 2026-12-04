@@ -414,7 +414,7 @@ extern "C" __global__ void __launch_bounds__(gdn_chunk::NTH, 1) fn_gdn_chain_chu
                                                                                   float* state_out, int rows, float* ys_out,
                                                                                   int plant) {
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800
-    gdn_chunk::chain<16, 48>(qn, kn, v, gb, state_in, state_out, rows, ys_out, plant);
+    gdn_chunk::chain<16, FN_GDN_VALUE_HEADS>(qn, kn, v, gb, state_in, state_out, rows, ys_out, plant);
 #endif
 }
 

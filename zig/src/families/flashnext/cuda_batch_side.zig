@@ -45,13 +45,13 @@ pub fn slotOn() bool {
 /// Where the shared expert's fp32 down rows go: y's shared slot of a one-row pass (slotOn), else shared_out.
 pub fn downOut(pass: anytype, n: usize) u64 {
     const s = pass.s;
-    return if (n == 1 and slotOn()) s.y + (s.slots - 1) * dims * 4 else s.shared_out;
+    return if (n == 1 and slotOn()) s.y + (s.slots - 1) * pass.s.hidden * 4 else s.shared_out;
 }
 
 /// shared_out's rows into y's shared s.slots, unless downOut wrote them there.
 pub fn scatter(pass: anytype, glue: anytype, st: cuda.Stream, n: usize) !void {
     const s = pass.s;
-    if (downOut(pass, n) == s.shared_out) try glue.sharedScatter(st, s.shared_out, s.y, n, dims, s.slots);
+    if (downOut(pass, n) == s.shared_out) try glue.sharedScatter(st, s.shared_out, s.y, n, pass.s.hidden, s.slots);
 }
 
 /// True when any of the layer's shared-expert projections (gate, up or down) is FITQ-coded.
@@ -75,7 +75,7 @@ pub fn runWith(pass: anytype, st: cuda.Stream, native: anytype, n: usize, keep_b
         break :blk sh[0].n;
     } else blk: {
         const gate = sh[0].native orelse return error.UnexpectedTensor;
-        try pass.k.nativeMatmul(st, s.mixed, dims, n, gate, s.shared_gate, s.native_part, .bf16);
+        try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, gate, s.shared_gate, s.native_part, .bf16);
         break :blk gate.n;
     };
     if (sh[1].fitq) |fu| {
@@ -83,7 +83,7 @@ pub fn runWith(pass: anytype, st: cuda.Stream, native: anytype, n: usize, keep_b
         try kit.runSide(st, try kit.table(fu.first(), s.shared_up), s.mixed, n);
     } else {
         const up = sh[1].native orelse return error.UnexpectedTensor;
-        try pass.k.nativeMatmul(st, s.mixed, dims, n, up, s.shared_up, s.native_part, .bf16);
+        try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, up, s.shared_up, s.native_part, .bf16);
     }
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, gate_n);
     try downWith(pass, st, s.shared_act, native, n, keep_bf16);
@@ -98,20 +98,20 @@ pub fn downWith(pass: anytype, st: cuda.Stream, input: u64, native: anytype, n: 
     if (native.shared[2].fitq != null) return @import("cuda_fitq_pass.zig").sharedDown(pass, st, input, native, n, keep_bf16);
     const s = pass.s;
     const w = native.shared[2].native orelse return error.UnexpectedTensor;
-    const col: usize = if (w.n == dims) 0 else if (pass.m.tp2 != null and 2 * w.n == dims) native.rank * w.n else return error.UnexpectedTensor;
-    const slot = s.y + (s.slots - 1) * dims * 4 + col * 4;
+    const col: usize = if (w.n == pass.s.hidden) 0 else if (pass.m.tp2 != null and 2 * w.n == pass.s.hidden) native.rank * w.n else return error.UnexpectedTensor;
+    const slot = s.y + (s.slots - 1) * pass.s.hidden * 4 + col * 4;
     // the input rows are w.k wide (wt.moe_w; half of it under .width)
-    if (cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, w.k, s.slots * dims))
-        return pass.k.native_lane.matmulF32Strided(st, input, w.k, n, w, slot, s.slots * dims);
+    if (cuda.qmmf_shared.eligible(pass.k.native_lane, n, w, w.k, s.slots * pass.s.hidden))
+        return pass.k.native_lane.matmulF32Strided(st, input, w.k, n, w, slot, s.slots * pass.s.hidden);
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
-    if (col == 0 and w.n == dims) {
+    if (col == 0 and w.n == pass.s.hidden) {
         try pass.k.nativeMatmul(st, input, w.k, n, w, downOut(pass, n), s.native_part, .f32);
         return scatter(pass, glue, st, n);
     }
     // fp32 rows [n][w.n] moved as 16-bit words (two a value, every bit kept) into the slot's columns
     try pass.k.nativeMatmul(st, input, w.k, n, w, s.shared_out, s.native_part, .f32);
     if (comptime @TypeOf(pass.k) == *const @import("cuda_batch_kernels.zig").Kernels) {
-        try ops.copyCols(pass.k, st, s.shared_out, w.n * 2, slot, s.slots * dims * 2, w.n * 2, n);
+        try ops.copyCols(pass.k, st, s.shared_out, w.n * 2, slot, s.slots * pass.s.hidden * 2, w.n * 2, n);
     } else return error.UnexpectedTensor;
 }
 
@@ -219,6 +219,7 @@ test "shared side: all 4 exact/FITQ combinations dispatch cleanly, gate side-str
     const MockScratch = struct {
         side: ?Side = null,
         slots: usize = wt.slots,
+        hidden: usize = dims,
         mixed: u64 = 0x1000,
         shared_gate: u64 = 0x2000,
         shared_up: u64 = 0x3000,

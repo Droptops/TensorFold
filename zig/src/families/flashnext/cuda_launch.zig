@@ -66,6 +66,7 @@ pub const layer_plan = @import("cuda_layer_plan.zig");
 pub const layer_refs = @import("cuda_layer_refs.zig");
 pub const layer_stats = @import("cuda_layer_stats.zig");
 pub const layer_rig = @import("cuda_layer_rig.zig");
+pub const native_qwen4_moe = @import("cuda_lanes.zig").NamespaceFor(Tri, true);
 pub const native = @import("cuda_lanes.zig").Namespace(Tri);
 /// Our own glue kernels, which every launch takes when no captured set is loaded
 pub const Glue = glue_.Glue;

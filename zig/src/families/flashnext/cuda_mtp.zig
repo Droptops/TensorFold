@@ -291,7 +291,9 @@ pub const Head = struct {
         defer store.loaded();
         defer if (e.fitq) |k| k.up.dropStage();
         var buf: [160]u8 = undefined;
-        if (weights and e.fitq != null) try fitq_load.admitHead(store, &buf);
+        if (weights and e.fitq != null) {
+            if (store.isQwen4Moe()) try fitq_load.admitHeadFor(fitq_load.qwen4, store, &buf) else try fitq_load.admitHead(store, &buf);
+        }
         const h = try gpa.create(Head);
         errdefer gpa.destroy(h);
         h.gpa = gpa;
@@ -305,7 +307,7 @@ pub const Head = struct {
             const ids = try gpa.alloc(u32, vocab);
             defer gpa.free(ids);
             for (ids, 0..) |*id, i| id.* = @intCast(i);
-            h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = dims, .format = "fitq", .group = 0, .scale_recipe = "the trunk's head, shared" });
+            h.artifact = try proposal.legacy.artifact(gpa, ids, .{ .vocab = vocab, .hidden = @intCast(e.heads.hidden()), .format = "fitq", .group = 0, .scale_recipe = "the trunk's head, shared" });
             errdefer h.artifact.deinit();
             h.ids = h.artifact.ids();
             h.service = try lanes.proposal_head.Service.legacy(gpa, &h.artifact);
@@ -345,14 +347,15 @@ pub const Head = struct {
         defer gpa.free(ne);
         const nh = try store.normScale(gpa, try store.tensor(fitq_load.mtp_root ++ ".pre_fc_norm_hidden.weight"));
         defer gpa.free(nh);
-        if (ne.len != dims or nh.len != wide) return error.UnexpectedTensor;
+        if (ne.len != e.heads.hidden() or nh.len != e.heads.wide()) return error.UnexpectedTensor;
         h.norm_e = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(ne));
         errdefer h.norm_e.free();
         h.norm_h = try cuda.DeviceBuffer.fromHost(driver, std.mem.sliceAsBytes(nh));
         errdefer h.norm_h.free();
-        h.fc_e = try fc(gpa, driver, e, fitq_load.mtp_fc[0]);
+        const fc_roles = if (store.isQwen4Moe()) fitq_load.qwen4.mtp_fc else fitq_load.mtp_fc;
+        h.fc_e = try fc(gpa, driver, e, fc_roles[0]);
         errdefer h.fc_e.free();
-        h.fc_h = try fc(gpa, driver, e, fitq_load.mtp_fc[1]);
+        h.fc_h = try fc(gpa, driver, e, fc_roles[1]);
         errdefer h.fc_h.free();
         h.mixer = if (e.fitq) |k| try fitq_load.hc(gpa, driver, &k.up, store, fitq_load.mtp_mixer, false) else try wt.loadHc(gpa, driver, store, fitq_load.mtp_mixer, false);
         errdefer h.mixer.free();

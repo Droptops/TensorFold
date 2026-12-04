@@ -13,11 +13,28 @@
 namespace {
 constexpr int D = DF_D;
 constexpr int HD = 128;
-constexpr int KVH = 8;
-constexpr int QH = 32;
+#ifdef DF_CAUSAL_8_TO_1
+constexpr bool CAUSAL = true;
+static_assert(D == 2048);
+#else
+constexpr bool CAUSAL = false;
+#endif
+constexpr int KVH = CAUSAL ? 2 : 8;
+constexpr int QH = CAUSAL ? 16 : 32;
+// Each attention CTA processes four consecutive query heads.
+__host__ __device__ constexpr int kvHead(int group) { return group / (QH / KVH / 4); }
+__host__ __device__ constexpr int blockKeys(int row) { return CAUSAL ? row + 1 : 8; }
 constexpr int KVW = KVH * HD;  // 1024
 constexpr int WIN = 2048;      // the sliding window (and the ring's slots)
 constexpr int BLOCK = 8;
+static_assert([] {
+    for (int q = 0; q < QH; ++q)
+        if (kvHead(q / 4) != q / (QH / KVH)) return false;
+    for (int row = 0; row < BLOCK; ++row)
+        for (int k = 0; k < BLOCK; ++k)
+            if ((k < blockKeys(row)) != (!CAUSAL || k <= row)) return false;
+    return true;
+}());
 constexpr int GROUP = 16;  // channels sharing one dynamic tap weight
 constexpr int GROUPS = D / GROUP;
 constexpr int CH = 16;  // key chunks of the chunked attention (df_attn_part: a block a kv head and chunk)
@@ -158,16 +175,16 @@ extern "C" __global__ void __launch_bounds__(256) df_attn(const __nv_bfloat16* q
     const __nv_bfloat16* K = ringK(rings[s], layer);
     const __nv_bfloat16* V = ringV(rings[s], layer);
     const long long n_ctx = start > lo ? start - lo : 0;
-    for (long long n = 0; n < n_ctx + BLOCK; ++n) {
+    for (long long n = 0; n < n_ctx + blockKeys(j); ++n) {
         const __nv_bfloat16 *kr, *vr;
         if (n < n_ctx) {
             const int slot = (int)((lo + n) % WIN);
-            kr = K + (long long)slot * KVW + kh * HD + lane * 4;
-            vr = V + (long long)slot * KVW + kh * HD + lane * 4;
+            kr = K + (long long)slot * KVW + kvHead(kh) * HD + lane * 4;
+            vr = V + (long long)slot * KVW + kvHead(kh) * HD + lane * 4;
         } else {
             const long long rb = (long long)s * BLOCK + (n - n_ctx);
-            kr = kb + rb * KVW + kh * HD + lane * 4;
-            vr = vb + rb * KVW + kh * HD + lane * 4;
+            kr = kb + rb * KVW + kvHead(kh) * HD + lane * 4;
+            vr = vb + rb * KVW + kvHead(kh) * HD + lane * 4;
         }
         float kf[4], vf[4];
         for (int i = 0; i < 4; ++i) {

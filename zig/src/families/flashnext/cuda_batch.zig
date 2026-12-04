@@ -168,17 +168,17 @@ pub fn Pass(comptime Tri: type) type {
         pub fn writeback(self: *Self, r0: usize, n: usize) !void {
             const s = self.s;
             const dummy = s.dummy;
-            const h = s.h + r0 * wide * 2;
-            const pss = s.pss + r0 * pss_n * 4;
+            const h = s.h + r0 * self.m.hidden * streams * 2;
+            const pss = s.pss + r0 * (self.m.hidden / 256) * streams * 4;
             const inj = s.inj + r0 * streams * 2;
-            const rs = self.rows * dims;
+            const rs = self.rows * self.m.hidden;
             if (self.pending == null) {
                 if (self.pss_ready and r0 == 0 and n == self.rows) {
                     self.pss_ready = false;
                     return;
                 }
                 self.pss_ready = false;
-                try self.tri.hcWriteback(h, h, pss, dummy, "*bf16", dummy, dummy, "*bf16", dummy, "*bf16", rs, n, dims, streams, 0, 1, 1, 1);
+                try self.tri.hcWriteback(h, h, pss, dummy, "*bf16", dummy, dummy, "*bf16", dummy, "*bf16", rs, n, self.m.hidden, streams, 0, 1, 1, 1);
                 return;
             }
             self.pending = null;
@@ -186,12 +186,12 @@ pub fn Pass(comptime Tri: type) type {
             if (self.pending_f32) {
                 // the fp32 branch rounded once, as MODE 2 rounds its sum (a slice of one)
                 self.pending_f32 = false;
-                try self.tri.hcWriteback(h, h, pss, s.moe_f32 + r0 * dims * 4, "*fp32", inj, dummy, "*bf16", dummy, "*bf16", rs, n, dims, streams, 4, 1, 1, 1);
+                try self.tri.hcWriteback(h, h, pss, s.moe_f32 + r0 * self.m.hidden * 4, "*fp32", inj, dummy, "*bf16", dummy, "*bf16", rs, n, self.m.hidden, streams, 4, 1, 1, 1);
                 return;
             }
-            const y = s.y + r0 * s.slots * dims * 4;
+            const y = s.y + r0 * s.slots * self.m.hidden * 4;
             const wts = s.wts + r0 * s.slots * 4;
-            try self.tri.hcWriteback(h, h, pss, dummy, "*bf16", inj, y, "*fp32", wts, "*fp32", rs, n, dims, streams, 2, s.slots - 1, s.slots, 1);
+            try self.tri.hcWriteback(h, h, pss, dummy, "*bf16", inj, y, "*fp32", wts, "*fp32", rs, n, self.m.hidden, streams, 2, s.slots - 1, s.slots, 1);
         }
 
         /// A read-out over rows [r0, r0 + n) of the streams: mixed and its group sums, and the inject gates.
@@ -202,12 +202,12 @@ pub fn Pass(comptime Tri: type) type {
         /// readout, keeping what its backward reads (rows r0 = 0 on): the streams, normed rows, v, up rows, gates.
         pub fn readoutKeep(self: *Self, hc_w: HcW, r0: usize, n: usize, keep: HcKeep) !void {
             const s = self.s;
-            const h = s.h + r0 * wide * 2;
-            const pss = s.pss + r0 * pss_n * 4;
+            const h = s.h + r0 * hc_w.down.k * 2;
+            const pss = s.pss + r0 * (hc_w.down.k / 256) * 4;
             const inj = s.inj + r0 * streams * 2;
-            const norm = s.norm + r0 * wide * 2;
-            const act = s.act + r0 * low * 2;
-            const xs_act = s.xs_act + r0 * (low / 32) * 4;
+            const norm = s.norm + r0 * hc_w.down.k * 2;
+            const act = s.act + r0 * hc_w.up.k * 2;
+            const xs_act = s.xs_act + r0 * (hc_w.up.k / 32) * 4;
             // a FITQ read-out keeps nothing for a backward: refused
             if (hc_w.down.fitq != null and !std.meta.eql(keep, HcKeep{})) return error.UnsupportedQuantization;
             if (hc_w.down.native != null or hc_w.down.fitq != null) {
@@ -217,23 +217,23 @@ pub fn Pass(comptime Tri: type) type {
                 // a FITQ read-out at decode rows normalizes inside its launch when it can
                 if (hc_w.down.fitq != null and std.meta.eql(keep, HcKeep{})) if (fp.foldedArgs(self, hc_w, r0, n, h, pss, eps)) |fa|
                     return self.tri.own.?.hcReadout(self.stream, fa.code, fa.a);
-                try self.tri.hcNormalize(h, pss, hc_w.scale.ptr, norm, eps, n, dims, streams);
+                try self.tri.hcNormalize(h, pss, hc_w.scale.ptr, norm, eps, n, hc_w.down.k / streams, streams);
                 if (hc_w.down.fitq != null) return @import("cuda_fitq_pass.zig").readout(self, hc_w, r0, n);
                 return hc.readoutNative(self, hc_w, r0, n);
             }
             if (n >= self.k.forms.readout_rows and self.tri.readoutTilesOwned() and std.meta.eql(keep, HcKeep{})) return tiles.readout(self.tri, self.k, self.stream, self.s, hc_w, r0, n);
-            try self.copy(keep.h, h, n * wide * 2);
+            try self.copy(keep.h, h, n * hc_w.down.k * 2);
             if (hc_sk * n * hc_w.n_down * 4 > s.hc_part_bytes) return error.UnexpectedTensor;
-            try self.tri.hcDown(h, pss, hc_w.scale.ptr, norm, hc_w.down.w.ptr, hc_w.down.s.ptr, hc_w.down.b.ptr, s.dn, s.hc_part, eps, n, hc_w.n_down, wide, dims, dims / 256, streams, hc_sk);
+            try self.tri.hcDown(h, pss, hc_w.scale.ptr, norm, hc_w.down.w.ptr, hc_w.down.s.ptr, hc_w.down.b.ptr, s.dn, s.hc_part, eps, n, hc_w.n_down, hc_w.down.k, hc_w.down.k / streams, hc_w.down.k / streams / 256, streams, hc_sk);
             if (keep.v != 0) try self.sumSlices(s.hc_part, keep.v, false, n * hc_w.n_down, hc_sk);
             const inj_ptr = if (hc_w.has_inj == 1) inj else act;
-            try self.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, hc_sk, n, streams, low, hc_w.n_down, hc_w.has_inj);
-            const mixed = s.mixed + r0 * dims * 2;
-            const xsm = s.xsm + r0 * (dims / 32) * 4;
+            try self.tri.hcReduceAct(s.hc_part, act, xs_act, inj_ptr, hc_sk, n, streams, hc_w.up.k, hc_w.n_down, hc_w.has_inj);
+            const mixed = s.mixed + r0 * (hc_w.down.k / streams) * 2;
+            const xsm = s.xsm + r0 * (hc_w.down.k / streams / 32) * 4;
             if (keep.up != 0) {
-                try self.tri.hcUpmixUp(act, xs_act, hc_w.up.w.ptr, hc_w.up.s.ptr, hc_w.up.b.ptr, norm, mixed, xsm, keep.up, n, wide, low, dims, streams);
-            } else try self.tri.hcUpmix(act, xs_act, hc_w.up.w.ptr, hc_w.up.s.ptr, hc_w.up.b.ptr, norm, mixed, xsm, n, wide, low, dims, streams);
-            try self.copy(keep.normed, norm, n * wide * 2);
+                try self.tri.hcUpmixUp(act, xs_act, hc_w.up.w.ptr, hc_w.up.s.ptr, hc_w.up.b.ptr, norm, mixed, xsm, keep.up, n, hc_w.down.k, hc_w.up.k, hc_w.down.k / streams, streams);
+            } else try self.tri.hcUpmix(act, xs_act, hc_w.up.w.ptr, hc_w.up.s.ptr, hc_w.up.b.ptr, norm, mixed, xsm, n, hc_w.down.k, hc_w.up.k, hc_w.down.k / streams, streams);
+            try self.copy(keep.normed, norm, n * hc_w.down.k * 2);
             if (hc_w.has_inj == 1) try self.copy(keep.inject, inj, n * streams * 2);
         }
 
@@ -397,7 +397,7 @@ pub fn Pass(comptime Tri: type) type {
 
         /// The staged ids' embedding rows into every stream of h.
         pub fn embedRows(self: *Self, n: usize) !void {
-            try self.tri.embedRows(self.m.table, self.s.ids, self.s.h, dims, streams, n);
+            try self.tri.embedRows(self.m.table, self.s.ids, self.s.h, self.m.hidden, streams, n);
         }
 
         /// Decoder layer `layer` over the pass's rows after its n-gram block: its MoE output left pending.
@@ -421,11 +421,11 @@ pub fn Pass(comptime Tri: type) type {
                 self.pending_f32 = false;
                 self.pss_ready = false;
                 if (had_pending and pending_f32) {
-                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.moe_f32, s.inj, s.dummy, s.dummy, n * dims, 2, 1);
+                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.moe_f32, s.inj, s.dummy, s.dummy, n * self.m.hidden, 2, 1);
                 } else if (had_pending) {
-                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.dummy, s.inj, s.y, s.wts, n * dims, 4, 1);
+                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.dummy, s.inj, s.y, s.wts, n * self.m.hidden, 4, 1);
                 } else {
-                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.dummy, s.dummy, s.dummy, s.dummy, n * dims, 3, 1);
+                    try hc.writebackNormBf16Fast(self, lw.attn_hc, n, s.dummy, s.dummy, s.dummy, s.dummy, n * self.m.hidden, 3, 1);
                 }
                 try hc.readoutBf16Fast(self, lw.attn_hc, n);
             } else {
@@ -471,7 +471,7 @@ pub fn Pass(comptime Tri: type) type {
                 self.deferred = null;
                 self.out_slices = try @import("cuda_tp2.zig").finishOut(self, dl);
             }
-            if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * dims, self.out_slices);
+            if (keep.mix_branch != 0) try self.sumSlices(s.part, keep.mix_branch, true, n * self.m.hidden, self.out_slices);
             const sl = zs.slices(self.zero_slices, s.cap, n, self.out_slices);
             self.zero_slices = false;
             if (layer + 1 == self.m.layers.len and self.unreadTail()) return; // head(.none) reads none of these rows
@@ -498,11 +498,11 @@ pub fn Pass(comptime Tri: type) type {
                 if (wb_fa) |fa| {
                     try self.tri.own.?.hcReadout(self.stream, fa.code, fa.a);
                 } else {
-                    try self.tri.hcWriteback(s.h, s.h, s.pss, self.k.fitq.?.ybf, "*bf16", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", 0, n, dims, streams, 5, 1, 1, 1);
+                    try self.tri.hcWriteback(s.h, s.h, s.pss, self.k.fitq.?.ybf, "*bf16", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", 0, n, self.m.hidden, streams, 5, 1, 1, 1);
                     try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
                 }
             } else {
-                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, dims, streams, 4, 1, 1, sl.count);
+                try self.tri.hcWriteback(s.h, s.h, s.pss, s.part, "*fp32", s.inj, s.dummy, "*bf16", s.dummy, "*bf16", sl.stride, n, self.m.hidden, streams, 4, 1, 1, sl.count);
                 try self.readoutKeep(lw.mlp_hc, 0, n, keep.mlp_hc);
             }
             // Fuse HC writeback into tp_mailbox_moe_wb only at small M <= 4 (5-20 CTAs, 0-1 loops): at M >= 8,

@@ -372,7 +372,7 @@ pub const Draft = struct {
         if (!d.open) return;
         d.open = false;
         if (d.log != null) return d.keptLate(d.rows);
-        for (seq.state, &d.spare) |*a, *b| std.mem.swap(cuda.DeviceBuffer, a, b);
+        for (seq.state, d.spare[0..seq.state.len]) |*a, *b| std.mem.swap(cuda.DeviceBuffer, a, b);
         d.aim();
     }
 

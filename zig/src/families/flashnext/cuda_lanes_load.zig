@@ -32,6 +32,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         std.log.err("flashnext: config.json's num_experts_per_tok is {d}; a captured kernel set routes top-10 only", .{checked.widths.top_k});
         return error.FlashNextWidthsOnCapturedGlue;
     }
+    const qwen = checked.widths.top_k == @import("cuda_widths.zig").qwen4_moe.top_k;
+    if (qwen and o.tp != 1) return error.UnsupportedQuantization;
     try config.serves(mode, o.tp);
     if (o.tp != 1 and mode == .affine) return error.FlashNextRanksNeedModelopt;
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
@@ -44,7 +46,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     prompt.kv8 = o.kv8;
     // pending DeltaNet rows run on one GPU only: TF_FLASHNEXT_KEEP_LATE=1 with tensor parallel is refused
     const Draft = @import("cuda_mtp_draft.zig").Draft;
-    const late_fits = o.tp == 1;
+    const late_fits = o.tp == 1 and !qwen;
     if (Draft.lateWanted() == true and !late_fits) return error.FlashNextKeepLateUnsupported;
     Draft.late_on = (Draft.lateWanted() orelse true) and late_fits;
     const driver: *cuda.Driver = @constCast(ctx.d);
