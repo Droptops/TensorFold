@@ -191,15 +191,19 @@ pub const Store = struct {
 
     /// Infer one checkpoint-wide convention from every decoder HC norm (a layer set's own), never the final mixer's.
     pub fn detectNorms(self: *Store) !void {
+        // The target's own geometry: Qwen4 MoE has 40 layers of 4 x 2048 HC streams, Flash Next 48 of 4 x 2560.
+        const heads: @import("cuda_heads.zig").Heads = if (self.isQwen4Moe()) .qwen4_moe else .full;
+        const layers = heads.fullLayers() + heads.linearLayers();
+        std.debug.assert(layers <= wt.layers_n);
         var means: [wt.layers_n]f64 = undefined;
         var buf: [160]u8 = undefined;
         var n: usize = 0;
-        for (0..wt.layers_n) |i| {
+        for (0..layers) |i| {
             if (self.layerSet()) |p| if (!p.has(i)) continue;
             const name = try std.fmt.bufPrint(&buf, "language_model.model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{i});
             const values = try wt.asF32(self.gpa, try self.tensor(name));
             defer self.gpa.free(values);
-            if (values.len != wt.wide) return error.UnexpectedTensor;
+            if (values.len != heads.wide()) return error.UnexpectedTensor;
             var sum: f64 = 0;
             for (values) |v| {
                 if (!std.math.isFinite(v)) return error.InvalidNormConvention;
