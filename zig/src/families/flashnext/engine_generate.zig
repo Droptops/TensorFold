@@ -457,7 +457,7 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
         const cancel = !stop and emitted < max_tokens and out.cancelled(out.ctx);
         const ag = e.agreeRound(
             stop or emitted >= max_tokens or cancel,
-            if (!m.has_mtp) 0 else if (by_cost) |*c| c.pick() else rule.pick(),
+            if (!m.has_mtp and dfl == null) 0 else if (by_cost) |*c| c.pick() else rule.pick(), // a target without MTP drafts only with DFlash2
         ) catch |err| {
             failed = err;
             break;

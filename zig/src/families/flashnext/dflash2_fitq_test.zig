@@ -165,7 +165,7 @@ test "Flash Next context: FITQ plain8 lm_head 7-row candidate scoring, top-k, an
     // dflash2_encode.head must score variable `slots` (<= BLOCK - 1) mask rows through m.lane(..., lane, ..., logits).
     const enc_src = @embedFile("dflash2_encode.zig");
     try t.expect(std.mem.indexOf(u8, enc_src, "r.rows = slots;") != null);
-    try t.expect(std.mem.indexOf(u8, enc_src, "try m.lane(x, D, lane, \"lane_qmm_bytes_grouped@head\", logits);") != null);
+    try t.expect(std.mem.indexOf(u8, enc_src, "try m.lane(x, m.r.shape.hidden, lane, \"lane_qmm_bytes_grouped@head\", logits);") != null);
     // Exact CPU reference for plain8 lm_head (7 mask slots x 8 vocab x 8 dim) -> df_topk -> df_walk.
     const slots = df.BLOCK - 1;
     const V = 8;

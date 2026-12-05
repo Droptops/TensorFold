@@ -5,7 +5,7 @@
 //! A refusal is returned as an error and named in a warning; the loader that receives it reports the failure.
 const std = @import("std");
 const fitq = @import("../../core/fitq.zig");
-const round = @import("../../core/bf16_round.zig");
+const round = @import("bf16_round");
 
 const Record = fitq.Record;
 const decode = fitq.decode;

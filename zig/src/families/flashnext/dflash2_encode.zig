@@ -193,7 +193,7 @@ pub fn block(d: *const Drafter, m: *Model, wids: Buf, md: Buf, slots_in: usize) 
     fence(r);
 }
 
-const AttnArgs = extern struct { heads: u32, kv_heads: u32, ring: u32, window: u32, block: u32, begin: u32, pos_word: i32, pos0: u32, scale: f32 };
+const AttnArgs = extern struct { heads: u32, kv_heads: u32, ring: u32, window: u32, block: u32, begin: u32, pos_word: i32, pos0: u32, scale: f32, causal: u32 };
 
 /// Every block row's heads over its sliding window of context and the whole block.
 fn attend(d: *const Drafter, l: *const df.Layer) void {
@@ -202,7 +202,7 @@ fn attend(d: *const Drafter, l: *const df.Layer) void {
     const e = r.enc;
     e.setPipeline(d.pipe(.attn));
     bind(e, &.{ d.s.qr, l.keys, l.vals, r.ar });
-    const a: AttnArgs = .{ .heads = c.heads, .kv_heads = c.kv_heads, .ring = df.RING, .window = c.window, .block = BLOCK, .begin = d.begin, .pos_word = AR_END, .pos0 = 0, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim))) };
+    const a: AttnArgs = .{ .heads = c.heads, .kv_heads = c.kv_heads, .ring = df.RING, .window = c.window, .block = BLOCK, .begin = d.begin, .pos_word = AR_END, .pos0 = 0, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(c.head_dim))), .causal = @intFromBool(c.causal) };
     e.setValue(a, 4);
     e.setBuffer(d.s.attn.b, d.s.attn.off, 5);
     e.dispatchGroups(mtl.Size.of(c.heads, BLOCK, 1), mtl.Size.of(128, 1, 1));
@@ -220,7 +220,7 @@ fn head(m: *Model, lane: fz.Lane, slots: usize, x: Buf, md: Buf, logits: Buf) !v
     }
     r.rows = slots;
     m.t.mdims = md;
-    try m.lane(x, D, lane, "lane_qmm_bytes_grouped@head", logits);
+    try m.lane(x, m.r.shape.hidden, lane, "lane_qmm_bytes_grouped@head", logits); // the drafter's width is the target's (checked at load)
 }
 
 const TopArgs = extern struct { n: u32, stride: u32, chunks: u32, from_ids: u32, k: u32 };

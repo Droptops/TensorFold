@@ -439,7 +439,11 @@ pub fn openConfigured(gpa: Allocator, io: std.Io, dir: []const u8, dump: ?[]cons
     const budget_settings = try images.budgetSettings(io, dir, vision, speed_up != null or std.c.getenv("TF_FLASHNEXT_TP") != null, a, why, try @import("flashnext_memory").withCache(settings, cache_gib));
     const eng = try fx.Engine.loadConfigured(gpa, io, dir, dump, speed_up, budget_settings);
     errdefer eng.deinit();
-    if (drafter) |d| try tf.flashnext_dflash2.attach(gpa, io, eng, d, a, why); // before the warm-up: its reply drafts
+    if (drafter) |d0| { // before the warm-up: its reply drafts; a FITQ drafter pairs with the served FITQ file's identity
+        var d = d0;
+        if (d.target == null) d.target = try tf.flashnext_dflash2.fitqTarget(gpa, io, dir);
+        try tf.flashnext_dflash2.attach(gpa, io, eng, d, a, why);
+    }
     if (learn != null and eng.r.tp != null) {
         why.* = "--learn is not kept across a Flash Next pair yet: leave it out, or serve on one Mac";
         return error.LearnOnPair;

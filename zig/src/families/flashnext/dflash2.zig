@@ -3,6 +3,8 @@ const std = @import("std");
 const mtl = @import("metal");
 const ks = @import("kernel_sources");
 const st = @import("../../core/safetensors.zig");
+const fitq = @import("../../core/fitq.zig");
+const fitq_read = @import("dflash2_fitq_read.zig");
 const fz = @import("replay.zig");
 const cfg = @import("dflash2_config.zig");
 const q4 = @import("dflash2_q4.zig");
@@ -135,19 +137,21 @@ pub const Drafter = struct {
         return d.pipes[@backingInt(k)];
     }
 
-    /// The drafter in `dir` (config.json, model.safetensors) on the target's device; `bits` 0 keeps its bf16
-    pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *Run, dir: []const u8, bits: u8) !*Drafter {
+    /// The drafter in `dir` (config.json beside model.safetensors, or beside a FITQ drafter written for `target`)
+    /// on the target's device; `bits` 0 keeps its bf16 (a FITQ drafter's matrices decoded to bf16 at load)
+    pub fn load(gpa: std.mem.Allocator, io: std.Io, r: *Run, dir: []const u8, bits: u8, target: ?fitq.Target) !*Drafter {
         if (bits != 0 and bits != 4) return error.FlashNextDFlash2Bits;
-        const c = try readConfig(gpa, io, dir);
-        const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
-        defer gpa.free(path);
-        var file = try st.File.open(gpa, io, path);
-        defer file.closeCopied(io);
+        // the config the served target pairs with: Qwen4-35B-A3B's drafter (causal, taps 19/23/27/31/35), else the 125B's
+        const want: Config = if (r.shape.id == .qwen4_35b) cfg.qwen4_moe else .{};
+        const c = try readConfig(gpa, io, dir, want);
+        if (c.hidden != r.shape.hidden or c.vocab != VOCAB) return error.FlashNextDFlash2Shape;
+        var src = try Src.open(gpa, io, dir, target);
+        defer src.close(io);
         const d = try gpa.create(Drafter);
         errdefer gpa.destroy(d);
         d.* = .{ .gpa = gpa, .r = r, .c = c, .pipes = undefined, .fc = undefined, .hidden_norm = undefined, .norm = undefined, .hproj = undefined, .pred = undefined, .succ = undefined, .layers = undefined, .s = undefined, .taps = undefined };
         const held0 = r.device.allocated();
-        var w: Weights = .{ .r = r, .f = &file, .q4 = bits == 4 };
+        var w: Weights = .{ .r = r, .src = &src, .q4 = bits == 4 };
         const h: usize = c.hidden;
         const dyn: usize = 4 * (h / c.group);
         d.fc = try w.linear("fc.weight", h, c.tapWidth());
@@ -185,7 +189,7 @@ pub const Drafter = struct {
                 .vals = try buf(r, RING * kvw * 2),
             };
         }
-        if (w.seen != file.names.count()) return error.FlashNextDFlash2Tensors; // a tensor this port does not read
+        if (w.seen() != src.tensors()) return error.FlashNextDFlash2Tensors; // a tensor this port does not read
         const lib = try r.ownResource(try mtl.Library.fromSource(r.device, ks.flashnext_dflash2, mtl.CompileOptions.mlx()));
         inline for (@typeInfo(Kernel).@"enum".field_names, 0..) |name, i| d.pipes[i] = try r.ownResource(try mtl.Pipeline.init(r.device, lib, "df_" ++ name, false));
         const ffn: usize = c.intermediate;
@@ -217,7 +221,7 @@ pub const Drafter = struct {
         };
         d.taps = .{ .pipe = d.pipe(.tap), .win = try buf(r, MAXR * tw * 2), .pre = try buf(r, PRE * tw * 2), .ids = c.target_layer_ids, .width = c.hidden };
         d.bytes = r.device.allocated() - held0;
-        std.log.info("flash next: DFlash2 drafter from {s} ({s}, {d} MiB on the device)", .{ dir, if (bits == 4) "4-bit projections" else "bf16", d.bytes >> 20 });
+        std.log.info("flash next: DFlash2 drafter from {s} ({s}{s}, {d} MiB on the device)", .{ dir, if (src == .fitq) "FITQ matrices decoded to " else "", if (bits == 4) "4-bit projections" else "bf16", d.bytes >> 20 });
         return d;
     }
 
@@ -232,8 +236,9 @@ pub const Drafter = struct {
     }
 };
 
-/// --drafter's directory and --drafter-bits (0: its bf16 weights, 4: its projections quantized at load).
-pub const Open = struct { dir: []const u8, bits: u8 };
+/// --drafter's directory and --drafter-bits (0: its bf16 weights, 4: its projections quantized at load); `target`
+/// is the served FITQ file's identity a FITQ drafter must name (null: the target is not a FITQ file).
+pub const Open = struct { dir: []const u8, bits: u8, target: ?fitq.Target = null };
 
 /// The drafter in `o` loaded onto `eng`'s device for its replies' rounds; `why` names a refusal or load failure.
 pub fn attach(gpa: std.mem.Allocator, io: std.Io, eng: *@import("engine.zig").Engine, o: Open, a: std.mem.Allocator, why: *[]const u8) !void {
@@ -241,7 +246,7 @@ pub fn attach(gpa: std.mem.Allocator, io: std.Io, eng: *@import("engine.zig").En
         why.* = "--drafter drafts on one Mac: serve Flash Next without --speed-up, or without --drafter";
         return error.DrafterOnPair;
     }
-    eng.df = Drafter.load(gpa, io, eng.r, o.dir, o.bits) catch |err| {
+    eng.df = Drafter.load(gpa, io, eng.r, o.dir, o.bits, o.target) catch |err| {
         why.* = try std.fmt.allocPrint(a, "the DFlash2 drafter in {s} cannot load for Flash Next ({s})", .{ o.dir, @errorName(err) });
         return err;
     };
@@ -251,38 +256,130 @@ fn buf(r: *Run, n: usize) !Buf {
     return .{ .b = try r.buffer(n) };
 }
 
-fn readConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Config {
+fn readConfig(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, want: Config) !Config {
     const path = try std.fs.path.join(gpa, &.{ dir, "config.json" });
     defer gpa.free(path);
     const text = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20));
     defer gpa.free(text);
-    return cfg.parse(gpa, text);
+    return cfg.parseForTarget(gpa, text, want);
+}
+
+/// The served FITQ folder's identity a FITQ drafter must name (core.fitq.pairDrafter); null when `dir` holds no FITQ file.
+pub fn fitqTarget(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !?fitq.Target {
+    if (!try fitq.present(io, dir)) return null;
+    var h = try fitq.Header.read(gpa, io, dir, null);
+    defer h.deinit();
+    return h.target;
+}
+
+/// Where the drafter's tensors are read: model.safetensors (every tensor bf16) or a FITQ drafter (model.fitq).
+const Src = union(enum) {
+    st: struct { file: st.File, seen: usize = 0 },
+    fitq: struct { file: fitq.File, gpa: std.mem.Allocator, rd: ?fitq_read.Reader = null },
+
+    /// `dir`'s drafter: a FITQ one (every SPEC check, paired with `target`) or model.safetensors; both is refused.
+    fn open(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, target: ?fitq.Target) !Src {
+        const coded = try fitq.present(io, dir);
+        const path = try std.fs.path.join(gpa, &.{ dir, "model.safetensors" });
+        defer gpa.free(path);
+        const plain = blk: {
+            std.Io.Dir.cwd().access(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        };
+        if (coded and plain) {
+            std.log.err("flash next DFlash2: {s} holds both a FITQ file and model.safetensors", .{dir});
+            return error.FlashNextDFlash2Folder;
+        }
+        if (!coded) return .{ .st = .{ .file = try st.File.open(gpa, io, path) } };
+        const want = target orelse {
+            std.log.err("flash next DFlash2: {s} is a FITQ drafter, but the served target is not a FITQ file: nothing to pair it with", .{dir});
+            return error.FlashNextDFlash2TargetNotFitq;
+        };
+        var f = try fitq.File.open(gpa, io, dir, .{ .records = .home });
+        errdefer f.close(io);
+        try checkFitq(&f, dir, want);
+        return .{ .fitq = .{ .file = f, .gpa = gpa } };
+    }
+
+    fn close(s: *Src, io: std.Io) void {
+        switch (s.*) {
+            .st => |*x| x.file.closeCopied(io),
+            .fitq => |*x| {
+                if (x.rd) |*rd| rd.deinit();
+                x.file.close(io);
+            },
+        }
+    }
+
+    /// The tensors the port must read: every safetensors name, or every FITQ record but its sign vectors.
+    fn tensors(s: *Src) usize {
+        return switch (s.*) {
+            .st => |*x| x.file.names.count(),
+            .fitq => |*x| fitq_read.tensors(&x.file),
+        };
+    }
+};
+
+/// A FITQ drafter's meta and roles: a complete file for `target`, its layers named `layers.`, every tensor `drafter`.
+fn checkFitq(f: *const fitq.File, dir: []const u8, target: fitq.Target) !void {
+    if (f.partial != null) {
+        std.log.err("flash next DFlash2: {s}'s FITQ file is a layer-set file (meta.partial), not a drafter", .{dir});
+        return error.FlashNextDFlash2Fitq;
+    }
+    var why: fitq.Why = .{};
+    fitq.pairDrafter(f, target, &why) catch |err| {
+        std.log.err("flash next DFlash2: {s} is not the served target's drafter: {s}", .{ dir, why.text() });
+        return err;
+    };
+    for (f.records()) |r| {
+        if (r.kind == .signs or std.mem.eql(u8, r.role, "drafter")) continue;
+        std.log.err("flash next DFlash2: {s}'s {s} has role {s}, not drafter", .{ dir, r.name, r.role });
+        return error.FlashNextDFlash2Fitq;
+    }
 }
 
 /// The checkpoint's tensors copied (or quantized) into device buffers the target's Run holds.
 const Weights = struct {
     r: *Run,
-    f: *const st.File,
+    src: *Src,
     q4: bool,
-    seen: usize = 0,
 
-    fn get(w: *Weights, name: []const u8, shape: []const usize) !st.Tensor {
-        const t = w.f.get(name) orelse {
-            std.log.err("flash next DFlash2: no tensor {s}", .{name});
-            return error.FlashNextDFlash2Tensors;
+    fn seen(w: *const Weights) usize {
+        return switch (w.src.*) {
+            .st => |x| x.seen,
+            .fitq => |x| if (x.rd) |rd| rd.seen else 0,
         };
-        if (!t.is(.bf16, shape)) {
-            std.log.err("flash next DFlash2: {s} is not bf16 {any}", .{ name, shape });
-            return error.FlashNextDFlash2Tensors;
+    }
+
+    /// `name`'s bf16 bytes [shape]: as stored in model.safetensors, or a FITQ record's (valid until the next call).
+    fn get(w: *Weights, name: []const u8, shape: []const usize) ![]const u8 {
+        switch (w.src.*) {
+            .st => |*x| {
+                const t = x.file.get(name) orelse {
+                    std.log.err("flash next DFlash2: no tensor {s}", .{name});
+                    return error.FlashNextDFlash2Tensors;
+                };
+                if (!t.is(.bf16, shape)) {
+                    std.log.err("flash next DFlash2: {s} is not bf16 {any}", .{ name, shape });
+                    return error.FlashNextDFlash2Tensors;
+                }
+                x.seen += 1;
+                return t.bytes;
+            },
+            .fitq => |*x| {
+                if (x.rd == null) x.rd = .init(x.gpa, &x.file); // on first use: `file` sits at its final address
+                return x.rd.?.bf16Bytes(name, shape);
+            },
         }
-        w.seen += 1;
-        return t;
     }
 
     fn vector(w: *Weights, name: []const u8, shape: []const usize) !Buf {
-        const t = try w.get(name, shape);
-        const b = try buf(w.r, t.bytes.len);
-        @memcpy(b.b.contents()[0..t.bytes.len], t.bytes);
+        const bytes = try w.get(name, shape);
+        const b = try buf(w.r, bytes.len);
+        @memcpy(b.b.contents()[0..bytes.len], bytes);
         return b;
     }
 
@@ -291,11 +388,11 @@ const Weights = struct {
             const b = try w.vector(name, &.{ n, k });
             return .{ .w = b, .n = @intCast(n), .k = @intCast(k) };
         }
-        const t = try w.get(name, &.{ n, k });
+        const bytes = try w.get(name, &.{ n, k });
         if (k % 64 != 0) return error.FlashNextDFlash2Tensors;
         const groups = k / 64;
         const l: Linear = .{ .w = try buf(w.r, n * k / 2), .s = try buf(w.r, n * groups * 2), .b = try buf(w.r, n * groups * 2), .n = @intCast(n), .k = @intCast(k), .q4 = true };
-        const src: []align(1) const u16 = std.mem.bytesAsSlice(u16, t.bytes);
+        const src: []align(1) const u16 = std.mem.bytesAsSlice(u16, bytes);
         q4.quantize(src, n, k, l.w.b.slice(u32, n * k / 8), l.s.b.slice(u16, n * groups), l.b.b.slice(u16, n * groups));
         return l;
     }

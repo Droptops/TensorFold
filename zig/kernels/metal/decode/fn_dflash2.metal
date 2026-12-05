@@ -181,9 +181,9 @@ kernel void df_qk(const device bfloat* X [[buffer(0)]], const device bfloat* W [
   for (uint j = 0; j < 4; ++j) Vy[at + lane + 32 * j] = vs[lane + 32 * j];
 }
 
-struct df_attn_args { uint heads, kv_heads, ring, window, block, begin; int pos_word; uint pos0; float scale; };
+struct df_attn_args { uint heads, kv_heads, ring, window, block, begin; int pos_word; uint pos0; float scale; uint causal; };
 
-// Block row q (position P = base + q) of head h over the keys [max(begin, P + 1 - window), base + block): its
+// Block row q (position P = base + q) of head h over the keys [max(begin, P + 1 - window), base + block), or up to P + 1 when causal: its
 kernel void df_attn(const device bfloat* Q [[buffer(0)]], const device bfloat* K [[buffer(1)]],
                     const device bfloat* V [[buffer(2)]], const device int* ar [[buffer(3)]],
                     constant df_attn_args& a [[buffer(4)]], device bfloat* O [[buffer(5)]],
@@ -195,7 +195,7 @@ kernel void df_attn(const device bfloat* Q [[buffer(0)]], const device bfloat* K
   const uint base = a.pos_word >= 0 ? uint(ar[a.pos_word]) : a.pos0;
   const uint P = base + q;
   const uint lo = max(a.begin, P + 1 > a.window ? P + 1 - a.window : 0u);
-  const uint hi = base + a.block;
+  const uint hi = a.causal != 0 ? P + 1 : base + a.block; // causal (Qwen4's drafter): block keys up to row q, as CUDA's blockKeys
   const float4 qv = float4(((const device bfloat4*)(Q + (size_t(q) * a.heads + h) * 128))[lane]) * a.scale;
   float m = -INFINITY, l = 0.0f;
   float4 acc = 0.0f;
