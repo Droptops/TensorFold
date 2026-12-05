@@ -110,6 +110,7 @@ pub fn build(b: *std.Build) void {
     const cuda_options = @import("zig/build/options.zig").cuda(b);
     @import("zig/build/fitq.zig").steps(b, target, optimize, cuda_options.strip, test_step);
     @import("zig/build/mac_fitq_place.zig").steps(b, target, cuda_options.strip, test_step);
+    @import("zig/build/drafter_fitq.zig").steps(b, test_step);
     @import("zig/build/glm_ocr.zig").hostTests(b, test_step);
     @import("zig/build/dots_mocr.zig").hostTests(b, test_step);
     server_build.webHostTests(b, test_step);
