@@ -189,6 +189,7 @@ pub fn block(d: *const Drafter, m: *Model, wids: Buf, md: Buf, slots_in: usize) 
     r.enc.setValue(extern struct { slots: u32, rank: u32, top: u32, vocab: u32, hot_n: u32 }{ .slots = @intCast(slots), .rank = c.rank, .top = c.topk, .vocab = c.vocab, .hot_n = 0 }, 5);
     r.enc.setBuffer(wids.b, wids.off, 6);
     r.enc.setBuffer(s.ui.b, s.ui.off, 7);
+    r.enc.setBuffer(s.probs.b, s.probs.off, 8);
     r.enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(c.rank, 1, 1));
     fence(r);
 }

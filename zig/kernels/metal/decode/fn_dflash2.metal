@@ -308,7 +308,7 @@ kernel void df_walk(const device float* UV [[buffer(0)]], const device uint* UI 
                     const device float* H [[buffer(2)]], const device bfloat* P [[buffer(3)]],
                     const device bfloat* S [[buffer(4)]], constant df_walk_args& a [[buffer(5)]],
                     device uint* wids [[buffer(6)]], const device uint* HOT [[buffer(7)]],
-                    uint t [[thread_position_in_threadgroup]]) {
+                    device float* PR [[buffer(8)]], uint t [[thread_position_in_threadgroup]]) {
 #pragma clang fp contract(off)
   threadgroup float pg[256];
   threadgroup float sc[32];
@@ -334,6 +334,9 @@ kernel void df_walk(const device float* UV [[buffer(0)]], const device uint* UI 
       const uint raw = UI[e * a.top + best];
       prev = a.hot_n > 0 ? min(HOT[min(raw, a.hot_n - 1)], a.vocab - 1) : min(raw, a.vocab - 1);
       wids[1 + e] = prev;
+      float z = 0.0f; // the pick's chance: the softmax over the candidates' scores (the host selector's, temperature 1)
+      for (uint c = 0; c < a.top; ++c) z += precise::exp(sc[c] - sc[best]);
+      PR[e] = 1.0f / z;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

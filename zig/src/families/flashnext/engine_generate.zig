@@ -210,7 +210,8 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
     // gated lanes (FZ_GATE), greedy or sampled, at any context: the head's confidence sets each round's width
     const gt: ?*gate_mod.Gate = if (e.gate) |g| (if (tr == null and dfl == null and drafted and !watch.armed and r.tp == null) g else null) else null;
     const gfix: ?usize = if (platform.c.getenv("FZ_GATE_FIX")) |v| std.fmt.parseInt(usize, std.mem.span(v), 10) catch null else null; // dev: a fixed host window
-    const fixed: ?usize = if (!drafted) 0 else if (tr) |t| t.a + t.b else if (gt != null) (gfix orelse gate_mod.WMAX_FIRST) - 1 else depth;
+    const chain: ?@import("dflash2.zig").Chain = if (dfl) |d| d.chain else null; // CUDA's greedy chain: its depth each round, cut below
+    const fixed: ?usize = if (!drafted) 0 else if (tr) |t| t.a + t.b else if (gt != null) (gfix orelse gate_mod.WMAX_FIRST) - 1 else depth orelse if (chain) |ch| ch.depth else null;
     const rule0 = fixed orelse if (by_cost) |*c| c.pick() else rule.pick();
     const depth0 = if (dfl != null) @min(rule0, BLOCK - 1) else rule0; // a block drafts seven at most
     var next_depth: usize = depth0; // the rule's drafts for the next round to encode (rank 0's in speed-up mode)
@@ -285,7 +286,7 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
     var failed: ?anyerror = null;
     var kv_len: usize = m.pos; // the cache's rows after the rounds landed so far
     while (true) {
-        const wr = widths[round % 4];
+        var wr = widths[round % 4];
         var cb = r.queue.commandBuffer();
         if (!cpu_ple and round > 0) cb.waitForEvent(r.event, base + round);
         r.begin(cb, .serial);
@@ -351,6 +352,19 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
             try m.finish(cb);
             cb = r.queue.commandBuffer();
             r.begin(cb, .serial);
+            // CUDA's chain stop: the drafts are on the host now, so the window narrows to those the stop proposes
+            // (a copied window, or one carrying a forced close, keeps its rows)
+            if (chain) |ch| if (dfl) |d| if (wr > 1 and !watch.armed and depth == null) {
+                const looked = round > 0 and e.copy; // lookupEncode ran this round and set ar[801]
+                const copied = looked and r.ar.b.slice(i32, r.ar.off / 4 + 802)[r.ar.off / 4 + 801] != 0;
+                const rows = @import("dflash2.zig").chainCut(d.s.probs.b.slice(f32, BLOCK)[0..@min(wr - 1, BLOCK - 1)], ch.stop) + 1;
+                if (!copied and rows < wr) {
+                    wr = rows;
+                    widths[round % 4] = wr;
+                    m.t.rows = e.rows_w[wr];
+                    m.t.mdims = e.mdims_w[wr];
+                }
+            };
         }
         w_sum += wr;
         const ub = (@as(usize, @intCast(T)) + w_sum) / 4 + 2;

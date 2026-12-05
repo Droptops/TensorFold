@@ -112,6 +112,7 @@ pub const Scratch = struct {
     ti: Buf,
     uv: Buf,
     ui: Buf,
+    probs: Buf, // f32 a mask slot: the selector's chance of its pick (df_walk), for a chain's stop
     fcx: Buf, // CHUNK rows: an absorb's fused taps, then normed
     hn: Buf,
 };
@@ -131,6 +132,7 @@ pub const Drafter = struct {
     s: Scratch,
     taps: Taps,
     begin: u32 = 0, // the first position this reply's context holds
+    chain: ?Chain = null, // CUDA's greedy chain rule in place of the engine's adaptive depth (TF_FLASHNEXT_DFLASH2_ADAPTIVE=0)
     bytes: usize = 0, // device bytes the drafter holds
 
     pub fn pipe(d: *const Drafter, k: Kernel) mtl.Pipeline {
@@ -216,11 +218,13 @@ pub const Drafter = struct {
             .ti = try buf(r, BLOCK * CHUNKS * c.topk * 4),
             .uv = try buf(r, BLOCK * c.topk * 4),
             .ui = try buf(r, BLOCK * c.topk * 4),
+            .probs = try buf(r, BLOCK * 4),
             .fcx = try buf(r, CHUNK * h * 2),
             .hn = try buf(r, CHUNK * h * 2),
         };
         d.taps = .{ .pipe = d.pipe(.tap), .win = try buf(r, MAXR * tw * 2), .pre = try buf(r, PRE * tw * 2), .ids = c.target_layer_ids, .width = c.hidden };
         d.bytes = r.device.allocated() - held0;
+        d.chain = try chainRule(r.shape.id == .qwen4_35b);
         std.log.info("flash next: DFlash2 drafter from {s} ({s}{s}, {d} MiB on the device)", .{ dir, if (src == .fitq) "FITQ matrices decoded to " else "", if (bits == 4) "4-bit projections" else "bf16", d.bytes >> 20 });
         return d;
     }
@@ -250,6 +254,47 @@ pub fn attach(gpa: std.mem.Allocator, io: std.Io, eng: *@import("engine.zig").En
         why.* = try std.fmt.allocPrint(a, "the DFlash2 drafter in {s} cannot load for Flash Next ({s})", .{ o.dir, @errorName(err) });
         return err;
     };
+}
+
+/// CUDA's greedy chain for one request (cuda_lanes_dflash.zig): up to `depth` drafts, cut by the stop rule on the
+/// selector's chances. Only FITQ rounds cut (they wait for the drafter on the host anyway); others draft `depth`.
+pub const Chain = struct { depth: usize, stop: f64 };
+
+/// TF_FLASHNEXT_DFLASH2_ADAPTIVE=0: the chain at TF_FLASHNEXT_DRAFTS_GREEDY (capped at a block's seven) and
+/// TF_FLASHNEXT_CONFIDENCE, as CUDA reads them; 1 keeps the engine's adaptive depth. Unset: the chain for Qwen4-35B-A3B
+/// (on the M5 Ultra it drafts code 11% faster and prose as fast), the adaptive depth for every other target.
+fn chainRule(qwen4: bool) !?Chain {
+    const environment = @import("sys").environment;
+    if (try environment.read(bool, "TF_FLASHNEXT_DFLASH2_ADAPTIVE", !qwen4)) return null;
+    const greedy = try environment.read(usize, "TF_FLASHNEXT_DRAFTS_GREEDY", 8);
+    return .{ .depth = @max(1, @min(greedy, BLOCK - 1)), .stop = try environment.read(f64, "TF_FLASHNEXT_CONFIDENCE", -0.4) };
+}
+
+/// The drafts a chain proposes from its chances, as CUDA's Stop (cuda_mtp.zig) takes them: c > 0, a later draft only
+/// at or above c; c < 0, while the running product stays at or above -c (the first draft always); 0, every draft.
+pub fn chainCut(probs: []const f32, c: f64) usize {
+    var product: f64 = 1.0;
+    for (probs, 0..) |pf, j| {
+        const p: f64 = pf;
+        if (c > 0) {
+            if (p < c) return if (j == 0) 1 else j;
+        } else if (c < 0) {
+            product *= p;
+            if (product < -c) return if (j == 0) 1 else j;
+        }
+    }
+    return probs.len;
+}
+
+test "a chain's cut matches CUDA's stop rule" {
+    const t = std.testing;
+    try t.expectEqual(@as(usize, 2), chainCut(&.{ 0.8, 0.6, 0.8, 0.9 }, -0.4)); // 0.8, 0.48, then 0.384
+    try t.expectEqual(@as(usize, 1), chainCut(&.{ 0.3, 0.9 }, -0.4)); // the first always
+    try t.expectEqual(@as(usize, 3), chainCut(&.{ 0.9, 0.9, 0.9 }, -0.4));
+    try t.expectEqual(@as(usize, 1), chainCut(&.{ 0.5, 0.9 }, 0.6)); // per draft: the first proposed, then stop
+    try t.expectEqual(@as(usize, 2), chainCut(&.{ 0.7, 0.7, 0.5 }, 0.6));
+    try t.expectEqual(@as(usize, 3), chainCut(&.{ 0.01, 0.01, 0.01 }, 0));
+    try t.expectEqual(@as(usize, 0), chainCut(&.{}, -0.4));
 }
 
 fn buf(r: *Run, n: usize) !Buf {
