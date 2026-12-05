@@ -269,7 +269,9 @@ pub const Glue = struct {
             // 8 rows (decode: 1, 2 or 4) and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
             if (pg.pt != 0) a.add(pg);
-            if (g.bf16_hc_fast and fns_mod.qsaTcOn() and rows >= 16) {
+            // Keep multi-token verify bursts (<= 16 rows, e.g. DFlash2 k<=15 + anchor) on the
+            // scalar bit-exact path so verify matches M=1 decode bit-for-bit; prefill (>= 32) keeps TC.
+            if (g.bf16_hc_fast and fns_mod.qsaTcOn() and rows >= 32) {
                 const f_tc = if (pg.pt != 0) g.f.scores_tc_paged else g.f.scores_tc;
                 return go(f_tc, s, .{ cdiv(rows, 64), cdiv(blocks, 64), 1 }, 128, 0, &a);
             }
