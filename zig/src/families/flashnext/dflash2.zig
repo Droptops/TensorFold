@@ -56,17 +56,21 @@ pub const Kernel = enum { tap, linear8, linear32, linear8f, q4_8, q4_32, norm, c
 /// Where the target's passes write the drafter's taps: a decode window's rows, or a prompt's last rows from `lo`.
 pub const Taps = struct {
     pipe: mtl.Pipeline,
-    win: Buf, // [MAXR][taps x D]: the window's rows in order
-    pre: Buf, // [PRE][taps x D]: prompt position lo + i at row i
+    win: Buf, // [MAXR][taps x width]: the window's rows in order
+    pre: Buf, // [PRE][taps x width]: prompt position lo + i at row i
     lo: usize = 0,
+    /// the target layers whose outputs are tapped, in the drafter's order (its config's target_layer_ids)
+    ids: [cfg.taps.len]u32 = cfg.taps,
+    /// the target's hidden width, one tap's row (its config's hidden)
+    width: u32 = D,
 
     const Args = extern struct { rows: u32, width: u32, slot: u32, taps: u32, cap: u32, shift: i32 };
 
     /// At the start of target layer `i`: the streams `h` after layer i - 1 when the drafter reads it. `pos`: a
     pub fn at(t: *const Taps, r: *Run, h: Buf, rows: usize, i: usize, pos: ?usize) void {
         if (i == 0 or rows == 0) return;
-        const slot = std.mem.indexOfScalar(u32, &cfg.taps, @intCast(i - 1)) orelse return;
-        var a: Args = .{ .rows = @intCast(rows), .width = D, .slot = @intCast(slot), .taps = cfg.taps.len, .cap = MAXR, .shift = 0 };
+        const slot = std.mem.indexOfScalar(u32, &t.ids, @intCast(i - 1)) orelse return;
+        var a: Args = .{ .rows = @intCast(rows), .width = t.width, .slot = @intCast(slot), .taps = t.ids.len, .cap = MAXR, .shift = 0 };
         var out = t.win;
         if (pos) |p| {
             if (p + rows <= t.lo or p >= t.lo + PRE) return;
@@ -78,7 +82,7 @@ pub const Taps = struct {
         r.enc.setBuffer(h.b, h.off, 0);
         r.enc.setValue(a, 1);
         r.enc.setBuffer(out.b, out.off, 2);
-        r.enc.dispatchThreads(mtl.Size.of(D, rows, 1), mtl.Size.of(256, 1, 1));
+        r.enc.dispatchThreads(mtl.Size.of(t.width, rows, 1), mtl.Size.of(256, 1, 1));
         if (!r.serial) r.enc.barrier();
     }
 };
@@ -211,7 +215,7 @@ pub const Drafter = struct {
             .fcx = try buf(r, CHUNK * h * 2),
             .hn = try buf(r, CHUNK * h * 2),
         };
-        d.taps = .{ .pipe = d.pipe(.tap), .win = try buf(r, MAXR * tw * 2), .pre = try buf(r, PRE * tw * 2) };
+        d.taps = .{ .pipe = d.pipe(.tap), .win = try buf(r, MAXR * tw * 2), .pre = try buf(r, PRE * tw * 2), .ids = c.target_layer_ids, .width = c.hidden };
         d.bytes = r.device.allocated() - held0;
         std.log.info("flash next: DFlash2 drafter from {s} ({s}, {d} MiB on the device)", .{ dir, if (bits == 4) "4-bit projections" else "bf16", d.bytes >> 20 });
         return d;
