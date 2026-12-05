@@ -342,8 +342,11 @@ pub fn decode(e: *Engine, prompt: []const u32, pick: u32, streams: Buf, max_toke
         if (watch.armed) think.force(r, e.wids, e.hist, wr); // the close's tokens as the window's drafts
         m.ple.cin = e.cins[round % 2];
         m.rec_slot = round % 2;
-        if (tr) |t| t.pleIds(r, wr, e.wids, m.t.ple_meta, m.t.ple_ids) else m.pleIdsGpu(wr, e.wids);
-        if (cpu_ple) {
+        // FITQ rounds of one row without drafts: the window's token and history are on the host already (the last
+        // round was waited for), so its n-gram ids hash here and the round runs as one command buffer
+        const host_ids = cpu_ple and wr == 1 and tr == null and gt == null and dfl == null and !watch.armed;
+        if (tr) |t| t.pleIds(r, wr, e.wids, m.t.ple_meta, m.t.ple_ids) else if (host_ids) m.pleIdsHost(wr, e.wids) else m.pleIdsGpu(wr, e.wids);
+        if (cpu_ple and !host_ids) {
             // FITQ's n-gram table stages on CPU from GPU t.ple_ids: finish drafting/hashing first.
             try m.finish(cb);
             cb = r.queue.commandBuffer();

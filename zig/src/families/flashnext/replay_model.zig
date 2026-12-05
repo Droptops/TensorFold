@@ -254,6 +254,39 @@ pub const Model = struct {
         if (!r.serial) r.enc.barrier();
     }
 
+    /// fz_ple_ids on the host, from the same inputs (the window's ids in `ids`, t.ple_meta) into t.ple_ids. For GPU
+    /// rounds whose window the host can already read: their history and ids were written by the round before.
+    pub fn pleIdsHost(m: *Model, rows: usize, ids: Buf) void {
+        const pm = m.t.ple_meta.b.slice(i64, 39);
+        const tok = (ids.b.contents() + ids.off)[0 .. 4 * rows];
+        const out = m.t.ple_ids.b.slice(u32, 16 * MAXR);
+        var seq: [2 + MAXR]i64 = undefined;
+        seq[0], seq[1] = .{ pm[0], pm[1] };
+        for (0..rows) |q| seq[2 + q] = std.mem.readInt(u32, tok[4 * q ..][0..4], .little);
+        const eos = pm[2];
+        for (0..rows) |row| {
+            const at = 2 + row;
+            var before: i64 = -1;
+            for (0..at) |q| if (seq[q] == eos) {
+                before = @intCast(q);
+            };
+            const in_seg = @as(i64, @intCast(at)) - (before + 1);
+            for (0..16) |hh| {
+                const ng: usize = if (hh < 8) 2 else 3;
+                var mixed: u64 = 0;
+                for (0..ng) |q| {
+                    const sh: i64 = if (in_seg >= @as(i64, @intCast(q))) seq[at - q] else eos;
+                    const term = @as(u64, @bitCast(sh)) *% @as(u64, @bitCast(pm[4 + q]));
+                    mixed = if (q == 0) term else mixed ^ term;
+                }
+                const size = pm[7 + hh];
+                var md = @rem(@as(i64, @bitCast(mixed)), size);
+                if (md < 0) md += size;
+                out[row * 16 + hh] = @truncate(@as(u64, @bitCast(md + pm[23 + hh])));
+            }
+        }
+    }
+
     /// Encode the window's forward (tokens read from `ids`, n-gram ids already in t.ple_ids) and its argmax.
     pub fn windowEncode(m: *Model, rows: usize, ids: Buf) !void {
         const r = m.r;
