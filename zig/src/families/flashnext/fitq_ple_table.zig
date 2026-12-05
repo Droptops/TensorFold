@@ -25,9 +25,11 @@ pub const Table = struct {
     ssd_pages: []const []u8 = &.{},
     workers: u32 = STAGE_WORKERS_DEFAULT,
     stage_min: u32 = STAGE_MIN_DEFAULT,
+    /// Int8 codes a row (160 for Flash Next 125B, 128 for Qwen4-35B-A3B).
+    dim: usize = NGRAM_DIM,
 
     pub fn rowBytes(t: *const Table) usize {
-        return ngramRow(t.eight);
+        return 2 + t.dim;
     }
 
     pub fn of(a: std.mem.Allocator, shards: []const load.Rows, side: ?Side) !Table {
@@ -38,12 +40,14 @@ pub const Table = struct {
         const seen = try a.alloc(bool, n);
         defer a.free(seen);
         @memset(seen, false);
+        const dim: usize = if (n > 0) @intCast(shards[0].record.shape[1]) else NGRAM_DIM;
+        if (dim == 0 or dim > NGRAM_DIM or dim % 32 != 0) return error.FitqUnexpectedRecord;
         for (shards) |t| {
             const name = t.record.name;
             const at = std.mem.lastIndexOf(u8, name, "shard_") orelse return error.FitqUnexpectedRecord;
             const end = std.mem.indexOfScalarPos(u8, name, at, '.') orelse name.len;
             const s = try std.fmt.parseInt(usize, name[at + 6 .. end], 10);
-            if (s >= n or seen[s] or t.record.kind != .int8row or t.record.shape[1] != NGRAM_DIM) return error.FitqUnexpectedRecord;
+            if (s >= n or seen[s] or t.record.kind != .int8row or t.record.shape[1] != dim) return error.FitqUnexpectedRecord;
             seen[s] = true;
             rows[s] = t;
         }
@@ -58,7 +62,7 @@ pub const Table = struct {
             },
             .mapped => {},
         };
-        return .{ .rows = rows, .starts = starts, .side = side, .eight = true, .ssd_pages = pages };
+        return .{ .rows = rows, .starts = starts, .side = side, .eight = true, .ssd_pages = pages, .dim = if (side != null) NGRAM_DIM else dim };
     }
 };
 

@@ -3,13 +3,13 @@ const std = @import("std");
 const core = @import("core");
 const place = @import("metal_fitq_place.zig");
 const expert_layer = @import("fitq_expert_layer.zig");
+const shape_mod = @import("flashnext_memory").shape;
 
 /// Flash Next's sizes as the Metal engine builds them (fitq_seam's D, WIDTH, EXPERTS; replay.LAYERS: fitq_build
 pub const D = 2560;
 pub const WIDTH = 640;
 pub const EXPERTS = 512;
 pub const LAYERS = 48;
-const NGRAM_DIM = 160;
 
 // The lanes' members in stitch order (fitq_build.model and fitq_build.B.hc / experts read these lists).
 pub const linear_proj = [_][]const u8{ ".linear_attn.in_proj_qkv.weight", ".linear_attn.in_proj_z.weight", ".linear_attn.in_proj_b.weight", ".linear_attn.in_proj_a.weight" };
@@ -65,6 +65,8 @@ fn Walk(comptime R: type) type {
         by: std.StringHashMapUnmanaged(*const R),
         skipped: std.StringHashMapUnmanaged(*const core.fitq.Skipped),
         slice: bool,
+        /// the checkpoint's geometry, picked by the embedding's width (Flash Next 125B: 2560, Qwen4-35B-A3B: 2048)
+        sh: shape_mod.Shape = shape_mod.flashnext_125b,
         report: Report = .{},
         buf: [256]u8 = undefined,
 
@@ -158,10 +160,10 @@ fn Walk(comptime R: type) type {
 
         /// fitq_build.B.experts: every expert coded, the layer's shapes, rot_in and gate_up signs
         fn experts(w: *W, stem: []const u8) Err!void {
-            var layer: expert_layer.Layer = .{ .dims = D, .width = WIDTH };
+            var layer: expert_layer.Layer = .{ .dims = @intCast(w.sh.hidden), .width = @intCast(w.sh.expert_width) };
             var codes: [2]?[]const u8 = .{ null, null };
             var mixed: [2]bool = .{ false, false };
-            for (0..EXPERTS) |e| {
+            for (0..w.sh.experts) |e| {
                 for ([_]expert_layer.Kind{ .gate_up, .down }, 0..) |kind, j| {
                     const r = try w.get("{s}.mlp.experts.{d}.{s}", .{ stem, e, @tagName(kind) });
                     try w.coded(r);
@@ -186,7 +188,14 @@ fn Walk(comptime R: type) type {
         fn run(w: *W, drafting: bool) Err!void {
             var stem_buf: [64]u8 = undefined;
             var any = false;
-            for (0..LAYERS) |i| {
+            {
+                const emb = try w.get("model.language_model.embed_tokens.weight", .{});
+                w.report.records -= 1;
+                w.sh = for (shape_mod.all) |sh| {
+                    if (emb.rank == 2 and emb.shape[1] == sh.hidden) break sh;
+                } else return w.refuse(emb.name, "an embedding of no known Flash Next width (2560, 2048)");
+            }
+            for (0..w.sh.layers) |i| {
                 const stem = try std.fmt.bufPrint(&stem_buf, "model.language_model.layers.{d}", .{i});
                 if (w.slice) {
                     var nb: [128]u8 = undefined;
@@ -198,7 +207,7 @@ fn Walk(comptime R: type) type {
                 try w.hc(try std.fmt.bufPrint(&sb, "{s}.mlp_hyper_connection", .{stem}), true);
                 try w.router(stem);
                 try w.experts(stem);
-                if (i % 4 != 3) {
+                if (w.sh.isLinearLayer(i)) {
                     try w.lane(stem, &linear_proj);
                     try w.lane(stem, &linear_out);
                     try w.conv(try w.get("{s}.linear_attn.conv1d.weight", .{stem}), false);
@@ -219,9 +228,9 @@ fn Walk(comptime R: type) type {
             if (h.kind != .@"packed" and h.kind != .plain8) return w.refuse(h.name, "a head the draft rows cannot be gathered from (packed, plain8)");
             const emb = try w.get("model.language_model.embed_tokens.weight", .{});
             switch (emb.kind) {
-                .int8row => if (emb.rank != 2 or emb.shape[1] != D or !has(emb, "u8") or !has(emb, "scale"))
-                    return w.refuse(emb.name, "an int8row embedding that is not [vocab][2560] with u8 and scale"),
-                .exact => if (emb.dtype == null or emb.dtype.? != .bf16 or emb.rank != 2 or emb.shape[1] != D) return w.refuse(emb.name, "an exact embedding that is not BF16 [vocab][2560]"),
+                .int8row => if (emb.rank != 2 or emb.shape[1] != w.sh.hidden or !has(emb, "u8") or !has(emb, "scale"))
+                    return w.refuse(emb.name, "an int8row embedding that is not [vocab][hidden] with u8 and scale"),
+                .exact => if (emb.dtype == null or emb.dtype.? != .bf16 or emb.rank != 2 or emb.shape[1] != w.sh.hidden) return w.refuse(emb.name, "an exact embedding that is not BF16 [vocab][hidden]"),
                 else => return w.refuse(emb.name, "an embedding other than int8row / exact BF16"),
             }
             try w.lane(ple_stem, &ple_kv);
@@ -253,7 +262,7 @@ fn Walk(comptime R: type) type {
                 const r = rp.*;
                 if (std.mem.indexOf(u8, r.name, ".ple_embedding.ngram_embedding.") == null) continue;
                 if (r.kind != .int8row) return w.refuse(r.name, "an n-gram table shard other than int8row");
-                if (r.shape[1] != NGRAM_DIM) return w.refuse(r.name, "an n-gram table shard without 160 values a row");
+                if (r.shape[1] != w.sh.ngramRowDim()) return w.refuse(r.name, "an n-gram table shard without the shape's values a row (160, 128)");
                 if (kind) |k| if (k != r.kind) return w.refuse(r.name, "n-gram table shards of two kinds");
                 kind = r.kind;
                 if (std.mem.lastIndexOf(u8, r.name, "shard_") == null) return w.refuse(r.name, "an n-gram table record not named ..shard_<n>..");

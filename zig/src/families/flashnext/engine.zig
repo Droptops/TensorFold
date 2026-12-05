@@ -19,7 +19,15 @@ const think = @import("think.zig");
 const sample = @import("sample.zig");
 pub const Think = think.Think;
 pub const quantizationProblem = load_admission.problemFor;
-pub const checkAdmitted = load_admission.checkAdmitted;
+/// Admission for an MLX checkpoint (config and index), or for a FITQ folder (model.fitq: config.json only; the
+/// Qwen4-35B-A3B FITQ load drafts nothing on Metal yet, so it is admitted without a drafting head).
+pub fn checkAdmitted(gpa: Allocator, io: Io, directory: []const u8) !Admitted {
+    if (!(try @import("fitq_engine_load.zig").present(io, directory))) return load_admission.checkAdmitted(gpa, io, directory);
+    var c = try config.Config.read(gpa, io, directory);
+    defer c.deinit();
+    const s = try @import("flashnext_memory").shape.matchConfig(&c);
+    return .{ .shape = s, .has_mtp = s.id == .flashnext_125b };
+}
 pub const openRefusal = load_admission.openRefusal;
 pub const Admitted = load_admission.Admitted;
 const Io = std.Io;

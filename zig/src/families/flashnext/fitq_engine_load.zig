@@ -7,6 +7,7 @@ const platform = @import("sys");
 const fz = @import("replay.zig");
 const ks = @import("kernel_sources");
 const config = @import("config.zig");
+const shape_mod = @import("flashnext_memory").shape;
 const place = @import("metal_fitq_place.zig");
 const fitq_build = @import("fitq_build.zig");
 const Engine = @import("engine.zig").Engine;
@@ -59,14 +60,27 @@ pub fn loadSlice(gpa: Allocator, io: Io, model_dir: []const u8, window: fz.Windo
 fn loadWith(gpa: Allocator, io: Io, model_dir: []const u8, window: fz.WindowSettings, slice_: ?fitq_build.Slice) !*Engine {
     const slice = slice_ != null;
     try @import("env_validate.zig").startup();
-    try window.validate(false);
+    // the checkpoint's geometry (Flash Next 125B or Qwen4-35B-A3B) before any kernel is compiled for it
+    const sh = blk: {
+        var ca = std.heap.ArenaAllocator.init(gpa);
+        defer ca.deinit();
+        var c0 = try config.Config.read(ca.allocator(), io, model_dir);
+        break :blk shape_mod.matchConfig(&c0) catch |err| {
+            std.log.err("flash next FITQ: config.json first differs from {s} at {s}", .{ shape_mod.nearest(&c0).name, shape_mod.firstMismatch(&c0, shape_mod.nearest(&c0)) orelse "?" });
+            return err;
+        };
+    };
+    try fz.window_config.validateForShape(sh, window, false);
+    // Qwen4 FITQ: no drafting layer on Metal yet (target-only greedy)
+    const has_mtp = sh.id == .flashnext_125b;
     if (window.ssd_experts != null) return error.FitqSsdExperts; // the FITQ experts stay resident (decision 3)
     const pool = mtl.objc.Pool.push();
     defer pool.pop();
     const device = try mtl.Device.init();
     errdefer device.deinit();
     const ram = std.process.totalSystemMemory() catch return error.NoMemoryReading;
-    const opt = options(window, ram, slice_);
+    var opt = options(window, ram, slice_);
+    if (!has_mtp) opt.drafting = false;
     const e = try gpa.create(Engine);
     errdefer gpa.destroy(e);
     e.gpa = gpa;
@@ -93,7 +107,7 @@ fn loadWith(gpa: Allocator, io: Io, model_dir: []const u8, window: fz.WindowSett
     errdefer e.arena_state.deinit();
     const arena = e.arena_state.allocator();
     const r = try arena.create(Run);
-    r.* = .{ .arena = arena, .device = device, .queue = try device.queue(), .window = window, .load_limit = 0, .rotary_enabled = false };
+    r.* = .{ .arena = arena, .device = device, .queue = try device.queue(), .window = window, .load_limit = 0, .rotary_enabled = false, .shape = sh, .has_mtp = has_mtp };
     errdefer r.deinit();
     r.fused_xsum = true;
     r.serial = true;
@@ -105,12 +119,12 @@ fn loadWith(gpa: Allocator, io: Io, model_dir: []const u8, window: fz.WindowSett
     r.sel = try Select.init(r, MAXR);
     if (!std.mem.eql(u8, std.mem.span(platform.c.getenv("FZ_ATTN2") orelse @as([*:0]const u8, "on")), "off")) {
         r.attn2 = try @import("attn2.zig").init(r, "q4_attn_parts#[24, 256]");
-        r.attn2_mtp = try @import("attn2.zig").init(r, "mtp:q4_attn_parts#[24, 256]");
+        if (r.has_mtp) r.attn2_mtp = try @import("attn2.zig").init(r, "mtp:q4_attn_parts#[24, 256]");
     }
     var cfg = try config.Config.read(arena, io, model_dir);
     const ple_values = try config.pleRef(&cfg);
     const m = try arena.create(Model);
-    m.* = .{ .r = r, .cap = window.capacity, .layers = undefined, .mix = undefined, .head = undefined, .embed = undefined, .ple = undefined, .t = undefined };
+    m.* = .{ .r = r, .cap = window.capacity, .has_mtp = r.has_mtp, .layers = undefined, .mix = undefined, .head = undefined, .embed = undefined, .ple = undefined, .t = undefined };
     const right_kn = true;
     const fx = @import("../../core/fitq_experts_metal.zig");
     const groups = fx.defaultGroups(fx.gpuCores(r.device));
@@ -132,7 +146,7 @@ fn loadWith(gpa: Allocator, io: Io, model_dir: []const u8, window: fz.WindowSett
     m.ple.w = null;
     try temporaries(r, m, cfg.eps, 1.0 / std.math.sqrt(@as(f64, @floatFromInt(cfg.head_dim))));
     try mtpBuffers(r, m);
-    try r.shapes.put(arena, "Kc_shape", (try i32Buf(r, &.{ 1, 2, @intCast(window.capacity), 256 })).b);
+    try r.shapes.put(arena, "Kc_shape", (try i32Buf(r, &.{ 1, @intCast(sh.kv_heads), @intCast(window.capacity), @intCast(sh.head_dim) })).b);
     try r.shapes.put(arena, "IDS_shape", (try i32Buf(r, &.{ MAXR, 1 })).b);
     e.r = r;
     e.m = m;

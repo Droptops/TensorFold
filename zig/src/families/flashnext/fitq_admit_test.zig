@@ -261,8 +261,8 @@ test "fitq_admit: FITQ 1.0 Option-2 (--mtp omit, int8row embed/table, plain8 att
     // Planted red control 1: int8row embedding missing scale part must be refused.
     emb.refs = &.{.{ .name = "u8" }};
     try expectRefused(a, recs, emb.name);
-    // Planted red control 2: int8row embedding wrong hidden dim must be refused.
+    // Planted red control 2: an int8row embedding of no known Flash Next width (2560, 2048) must be refused.
     emb.refs = &int8row_parts;
-    emb.shape[1] = 2048;
+    emb.shape[1] = 3072;
     try expectRefused(a, recs, emb.name);
 }

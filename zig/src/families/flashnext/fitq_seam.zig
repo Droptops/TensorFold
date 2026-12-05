@@ -5,6 +5,7 @@ const ks = @import("kernel_sources");
 const fx = @import("../../core/fitq_experts_metal.zig");
 const replay = @import("replay.zig");
 const ple_table = @import("fitq_ple_table.zig");
+const shape_mod = @import("flashnext_memory").shape;
 
 const Run = replay.Run;
 const Buf = replay.Buf;
@@ -22,6 +23,7 @@ const NGRAM_HEADS = ple_table.NGRAM_HEADS;
 const NGRAM_ROW_MAX = ple_table.NGRAM_ROW_MAX;
 
 pub const MAXR = 16;
+/// Flash Next 125B sizes: the upper bounds for scratch; the live geometry is Seam.d/w/low/topk/experts/width from r.shape.
 pub const D = 2560;
 pub const S = 4;
 pub const W = S * D;
@@ -94,11 +96,40 @@ pub const embed_s4_source =
 /// Embedding record kind supported on Mac: int8row or exact BF16 [vocab][D].
 pub fn embedKind(r: anytype) error{FitqUnexpectedRecord}!EmbedKind {
     return switch (r.kind) {
-        .int8row => if (r.rank == 2 and r.shape[1] == D) .i8 else error.FitqUnexpectedRecord,
-        .exact => if ((r.dtype orelse return error.FitqUnexpectedRecord) == .bf16 and r.rank == 2 and r.shape[1] == D) .bf16 else error.FitqUnexpectedRecord,
+        .int8row => if (r.rank == 2 and knownHidden(r.shape[1])) .i8 else error.FitqUnexpectedRecord,
+        .exact => if ((r.dtype orelse return error.FitqUnexpectedRecord) == .bf16 and r.rank == 2 and knownHidden(r.shape[1])) .bf16 else error.FitqUnexpectedRecord,
         else => error.FitqUnexpectedRecord,
     };
 }
+fn knownHidden(width: anytype) bool {
+    for (shape_mod.all) |sh| if (width == sh.hidden) return true;
+    return false;
+}
+
+/// The glue Metal source with its FQS_* geometry constants set for one shape (125B text is the recorded default).
+pub fn glueText(a: std.mem.Allocator, sh: shape_mod.Shape) ![]u8 {
+    var text = try std.mem.concat(a, u8, &.{ ks.fitq.seam, embed_s4_source });
+    const swaps = [_]struct { []const u8, usize }{
+        .{ "FQS_S = ", sh.hc_count },
+        .{ "FQS_D = ", sh.hidden },
+        .{ "FQS_LOW = ", sh.hc_lowrank },
+        .{ "FQS_TOPK = ", sh.topk },
+        .{ "FQS_NE = ", sh.experts },
+        .{ "FQS_NL = ", sh.routerRows() },
+        .{ "FQS_H = ", sh.ngramTotalHeads() },
+        .{ "FQS_HD = ", sh.ngramRowDim() },
+    };
+    for (swaps) |sw| {
+        const at = std.mem.indexOf(u8, text, sw[0]) orelse return error.FitqSeamSource;
+        if (std.mem.indexOfPos(u8, text, at + 1, sw[0]) != null) return error.FitqSeamSource;
+        const lo = at + sw[0].len;
+        const hi = std.mem.indexOfScalarPos(u8, text, lo, ';') orelse return error.FitqSeamSource;
+        const value = try std.fmt.allocPrint(a, "{d}", .{sw[1]});
+        text = try std.mem.concat(a, u8, &.{ text[0..lo], value, text[hi..] });
+    }
+    return text;
+}
+
 const DenseKey = struct { k: u32, rot_in: u32, code_mask: u32 };
 
 /// Pipelines for dense coded matrices (pgemm/pgemm2/hc_* null without matrix units).
@@ -147,7 +178,7 @@ pub const Many = struct {
     }
 
     fn at(w: *const Many, p: ManyPart) u64 {
-        return w.buf.gpuAddress() + w.off[@intFromEnum(p)];
+        return w.buf.gpuAddress() + w.off[@backingInt(p)];
     }
 };
 
@@ -176,11 +207,23 @@ pub const Seam = struct {
     dense: std.AutoHashMapUnmanaged(DenseKey, *DensePipes) = .empty,
     scratch: mtl.Buffer,
     off: [@typeInfo(Part).@"enum".field_names.len]usize,
+    /// Live geometry from r.shape (hidden, streams * hidden, hc low rank, routed top-k, experts, expert width).
+    d: u32 = D,
+    w: u32 = W,
+    low: u32 = LOW,
+    topk: u32 = TOPK,
+    n_experts: u32 = EXPERTS,
+    width: u32 = WIDTH,
+    is_125b: bool = true,
 
     /// Compile glue and bf16 row-projection libraries for this Metal GPU.
     pub fn init(r: *Run, right_kn: bool) !*Seam {
         const s = try r.arena.create(Seam);
-        const glue_text = try std.mem.concat(r.arena, u8, &.{ ks.fitq.seam, embed_s4_source });
+        const sh = r.shape;
+        if (sh.hidden > D or sh.wide() > W or sh.hc_lowrank > LOW or sh.topk > TOPK or sh.experts > EXPERTS or sh.expert_width > WIDTH or
+            sh.shared_width != sh.expert_width or sh.hc_count != S or sh.ngramTotalHeads() != NGRAM_HEADS or sh.ngramRowDim() + 2 > NGRAM_ROW_MAX)
+            return error.FitqSeamShape;
+        const glue_text = try glueText(r.arena, sh);
         const glue = try r.ownResource(try mtl.Library.fromSource(r.device, glue_text, mtl.CompileOptions.mlx()));
         const mv_text = try std.mem.concat(r.arena, u8, &.{ ks.core_bf16_matvec, "\nTF_BF16_MATVECS(fq_bf16)\nTF_BF16_MATVEC_MANY(fq_bf16_matvec_many, 16)\n" });
         const mv = try r.ownResource(try mtl.Library.fromSource(r.device, mv_text, mtl.CompileOptions.mlx()));
@@ -199,6 +242,13 @@ pub const Seam = struct {
             .mv_many = try r.ownResource(try mtl.Pipeline.init(r.device, mv, "fq_bf16_matvec_many", false)),
             .scratch = undefined,
             .off = undefined,
+            .d = @intCast(sh.hidden),
+            .w = @intCast(sh.wide()),
+            .low = @intCast(sh.hc_lowrank),
+            .topk = @intCast(sh.topk),
+            .n_experts = @intCast(sh.experts),
+            .width = @intCast(sh.expert_width),
+            .is_125b = sh.id == .flashnext_125b,
         };
         for ([_][]const u8{ "fq_bf16_matvec_1", "fq_bf16_matvec_2", "fq_bf16_matvec_4", "fq_bf16_matvec_8", "fq_bf16_matvec_16" }, &s.mv) |name, *p|
             p.* = try r.ownResource(try mtl.Pipeline.init(r.device, mv, name, false));
@@ -206,11 +256,13 @@ pub const Seam = struct {
         for (embed_s4_kernels, &s.embed_s4_k) |name, *p| p.* = try r.ownResource(try mtl.Pipeline.init(r.device, glue, name, false));
         const pitch = fx.rowPitch(W);
         const lens = [_]usize{
-            MAXR * 4, MAXR * plan_stride,
-            MAXR * pitch, MAXR * 4, MAXR * 4,
-            MAXR * pitch, MAXR * 4, MAXR * 4,
-            MAXR * W * 2, MAXR * (LOW + S) * 2, MAXR * LOW * 2, MAXR * W * 2,
-            MAXR * 2 * WIDTH * 2, MAXR * WIDTH * 2,
+            MAXR * 4,              MAXR * plan_stride,
+            MAXR * pitch,          MAXR * 4,
+            MAXR * 4,              MAXR * pitch,
+            MAXR * 4,              MAXR * 4,
+            MAXR * W * 2,          MAXR * (LOW + S) * 2,
+            MAXR * LOW * 2,        MAXR * W * 2,
+            MAXR * 2 * WIDTH * 2,  MAXR * WIDTH * 2,
             MAXR * (TOPK + 1) * 4, MAXR * NGRAM_HEADS * NGRAM_ROW_MAX,
         };
         var end: usize = 0;
@@ -221,7 +273,7 @@ pub const Seam = struct {
         s.scratch = try r.buffer(end);
         @memset(s.scratch.contents()[0..end], 0);
         // Pre-populate static 1-expert dense plans for rows = 1..MAXR (no fitq_moe_plan launch on dense decode).
-        const pbase = s.scratch.contents()[s.off[@intFromEnum(Part.plans)]..];
+        const pbase = s.scratch.contents()[s.off[@backingInt(Part.plans)]..];
         for (1..MAXR + 1) |nr| {
             const slot = pbase[(nr - 1) * plan_stride ..][0..plan_stride];
             const ints = std.mem.bytesAsSlice(i32, slot);
@@ -239,11 +291,11 @@ pub const Seam = struct {
     }
 
     fn part(s: *const Seam, p: Part) Buf {
-        return .{ .b = s.scratch, .off = s.off[@intFromEnum(p)] };
+        return .{ .b = s.scratch, .off = s.off[@backingInt(p)] };
     }
 
     fn at(s: *const Seam, p: Part) u64 {
-        return s.scratch.gpuAddress() + s.off[@intFromEnum(p)];
+        return s.scratch.gpuAddress() + s.off[@backingInt(p)];
     }
 
     /// Producer and gemm pipelines for (k, rot_in, code_mask), compiled once and cached.
@@ -435,7 +487,7 @@ pub const Seam = struct {
     }
 
     pub fn swigluRows(s: *const Seam, r: *Run, gu: Buf, act: Buf, rows: usize) void {
-        s.grid2(r, s.swiglu, &.{ gu, act }, .{ 1, WIDTH }, WIDTH, rows);
+        s.grid2(r, s.swiglu, &.{ gu, act }, .{ 1, @intCast(s.width) }, s.width, rows);
     }
 
     fn grid2(s: *const Seam, r: *Run, pipe: mtl.Pipeline, bufs: []const Buf, int: ?[2]i32, x: usize, y: usize) void {
@@ -459,16 +511,25 @@ pub const Seam = struct {
     const HcUpRedMixArgs = extern struct { up_w: u64, part: u64, u_amax: u64, u_xsum: u64, xn: u64, mixed: u64, rows: i32, ksplit: i32 };
 
     fn hcFused(s: *const Seam, r: *Run, h: *const Hc, hn: Buf, ssp: Buf, eps: Buf, rows: u32, mixed: Buf, inj: Buf) bool {
-        if (!s.opts.mpp or s.split == null or s.hc_up_red_mix == null) return false;
+        if (!s.is_125b or !s.opts.mpp or s.split == null or s.hc_up_red_mix == null) return false;
         if (h.down.members.len == 0 or h.down.members.len > 2 or h.up.members.len != 1) return false;
-        const d_dn = switch (h.down.members[0].what) { .dense => |d| d, .exact => return false };
-        const d_up = switch (h.up.members[0].what) { .dense => |d| d, .exact => return false };
+        const d_dn = switch (h.down.members[0].what) {
+            .dense => |d| d,
+            .exact => return false,
+        };
+        const d_up = switch (h.up.members[0].what) {
+            .dense => |d| d,
+            .exact => return false,
+        };
         if (d_dn.n != LOW or d_dn.k != W or d_up.n != W or d_up.k != LOW) return false;
         const p_nr = d_dn.pipes.hc_norm_rot orelse return false;
         const p_rar = d_up.pipes.hc_red_act_rot orelse return false;
         var inj_ex: ?Exact = null;
         if (h.down.members.len == 2) {
-            inj_ex = switch (h.down.members[1].what) { .exact => |ex| if (ex.n == S and ex.k == W) ex else return false, .dense => return false };
+            inj_ex = switch (h.down.members[1].what) {
+                .exact => |ex| if (ex.n == S and ex.k == W) ex else return false,
+                .dense => return false,
+            };
         }
         const nblk_dn: u32 = (LOW + 127) / 128;
         const nblk_up: u32 = (W + 127) / 128;
@@ -536,42 +597,42 @@ pub const Seam = struct {
     pub fn hc(s: *const Seam, r: *Run, h: *const Hc, hn: Buf, ssp: Buf, eps: Buf, rows: usize, mixed: Buf, inj: Buf) void {
         if (s.hcFused(r, h, hn, ssp, eps, @intCast(rows), mixed, inj)) return;
         const xn = s.part(.xn);
-        s.grid2(r, s.hc_norm, &.{ hn, ssp, h.nw, eps, xn }, null, W, rows);
+        s.grid2(r, s.hc_norm, &.{ hn, ssp, h.nw, eps, xn }, null, s.w, rows);
         s.laneTo(r, &h.down, xn, rows, s.part(.ylow), h.down.n);
         s.grid2(r, s.hc_act, &.{ s.part(.ylow), s.part(.act), inj }, .{ 1, @intCast(h.down.n) }, h.down.n, rows);
-        s.laneTo(r, &h.up, s.part(.act), rows, s.part(.yup), W);
-        s.grid2(r, s.hc_mix, &.{ s.part(.yup), xn, mixed }, null, D, rows);
+        s.laneTo(r, &h.up, s.part(.act), rows, s.part(.yup), s.w);
+        s.grid2(r, s.hc_mix, &.{ s.part(.yup), xn, mixed }, null, s.d, rows);
     }
 
     /// Routed experts (slots 0..9) plus shared expert (slot 10; fused as expert #512 on M5 when eligible).
     pub fn experts(s: *const Seam, r: *Run, x: *const Experts, work: *const fx.Work, mixed: Buf, lg: Buf, rows_buf: Buf, pick: Buf, wts: Buf, rows: usize, y: Buf) !void {
         const picks11 = s.part(.picks11);
-        const shared_id: i32 = if (x.fused_shared) EXPERTS else -1;
+        const shared_id: i32 = if (x.fused_shared) @intCast(s.n_experts) else -1;
         r.enc.setPipeline(s.route);
         for ([_]Buf{ lg, rows_buf, pick, picks11, wts }, 0..) |b, j| r.enc.setBuffer(b.b, b.off, j);
         r.enc.setValue(shared_id, 5);
         r.enc.dispatchGroups(mtl.Size.of(1, 1, 1), mtl.Size.of(32 * MAXR, 1, 1));
         step(r);
         if (x.shared_buf) |sb| r.enc.useResource(sb, mtl.ResourceUsage.read);
-        try fx.encode(x.pipes, r.enc, x.tables, work, .{ .x = view(mixed), .ldx = D, .rows = @intCast(rows), .topk = TOPK + 1, .picks = view(picks11), .out = view(y), .ldo = D, .ksplit = if (work.split != null) s.ksplit else 0, .barriers = !r.serial });
+        try fx.encode(x.pipes, r.enc, x.tables, work, .{ .x = view(mixed), .ldx = @intCast(s.d), .rows = @intCast(rows), .topk = @intCast(s.topk + 1), .picks = view(picks11), .out = view(y), .ldo = @intCast(s.d), .ksplit = if (work.split != null) s.ksplit else 0, .barriers = !r.serial });
         step(r);
         if (x.fused_shared) return;
-        s.laneTo(r, &x.shared_gu, mixed, rows, s.part(.gu), 2 * WIDTH);
-        s.grid2(r, s.swiglu, &.{ s.part(.gu), s.part(.sact) }, .{ 1, WIDTH }, WIDTH, rows);
-        s.laneTo(r, &x.shared_down, s.part(.sact), rows, y.at(TOPK * D * 2), (TOPK + 1) * D);
+        s.laneTo(r, &x.shared_gu, mixed, rows, s.part(.gu), 2 * s.width);
+        s.grid2(r, s.swiglu, &.{ s.part(.gu), s.part(.sact) }, .{ 1, @intCast(s.width) }, s.width, rows);
+        s.laneTo(r, &x.shared_down, s.part(.sact), rows, y.at(@as(usize, s.topk) * s.d * 2), (s.topk + 1) * s.d);
     }
 
     /// int8row or exact BF16 embedding gather: one stream [rows][D] (DFlash2/MTP) or 4 streams [rows][4][D] (target).
     pub fn embed(s: *const Seam, r: *Run, e: Embed, ids: Buf, rows: usize, out: Buf) void {
-        s.embedWith(r, s.embed_k[@intFromEnum(e.kind)], e, ids, rows, out);
+        s.embedWith(r, s.embed_k[@backingInt(e.kind)], e, ids, rows, out);
     }
     pub fn embedStreams(s: *const Seam, r: *Run, e: Embed, ids: Buf, rows: usize, out: Buf) void {
-        s.embedWith(r, s.embed_s4_k[@intFromEnum(e.kind)], e, ids, rows, out);
+        s.embedWith(r, s.embed_s4_k[@backingInt(e.kind)], e, ids, rows, out);
     }
     fn embedWith(s: *const Seam, r: *Run, k: mtl.Pipeline, e: Embed, ids: Buf, rows: usize, out: Buf) void {
         r.enc.useResource(e.values.buffer, mtl.ResourceUsage.read);
         r.enc.useResource(e.scale.buffer, mtl.ResourceUsage.read);
-        s.grid2(r, k, &.{ ids, .{ .b = e.values.buffer, .off = e.values.offset }, .{ .b = e.scale.buffer, .off = e.scale.offset }, out }, null, D, rows);
+        s.grid2(r, k, &.{ ids, .{ .b = e.values.buffer, .off = e.values.offset }, .{ .b = e.scale.buffer, .off = e.scale.offset }, out }, null, s.d, rows);
     }
 
     pub fn ple(s: *const Seam, r: *Run, t: *const Table, ids: []const u32, rows: usize, out: Buf) !void {
@@ -582,16 +643,16 @@ pub const Seam = struct {
 
     pub fn pleMany(s: *const Seam, r: *Run, t: *const Table, w: *const Many, job: *StageJob, ids: []const u32, rows: usize, out: Buf) !void {
         if (rows > w.stage_rows) return error.FitqPromptRows;
-        const into: Buf = .{ .b = w.buf, .off = w.off[@intFromEnum(Many.ManyPart.stage)] };
+        const into: Buf = .{ .b = w.buf, .off = w.off[@backingInt(Many.ManyPart.stage)] };
         try job.start(t, ids, rows, into.b.contents()[into.off..][0 .. rows * NGRAM_HEADS * t.rowBytes()]);
         s.pleWiden(r, t, into, rows, out);
     }
 
-    pub fn pleWiden(s: *const Seam, r: *Run, _: *const Table, into: Buf, rows: usize, out: Buf) void {
+    pub fn pleWiden(s: *const Seam, r: *Run, t: *const Table, into: Buf, rows: usize, out: Buf) void {
         r.enc.setPipeline(s.ple_rows);
         r.enc.setBuffer(into.b, into.off, 0);
         r.enc.setBuffer(out.b, out.off, 1);
-        r.enc.dispatchThreads(mtl.Size.of(160, NGRAM_HEADS, rows), mtl.Size.of(160, 1, 1));
+        r.enc.dispatchThreads(mtl.Size.of(t.dim, NGRAM_HEADS, rows), mtl.Size.of(t.dim, 1, 1));
         step(r);
     }
 };

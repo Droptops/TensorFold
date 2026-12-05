@@ -65,7 +65,7 @@ pub const Fitq = struct {
         const b = &p.b;
         const r = p.r;
         p.bind(p.pl[0], &.{ hn, b.ssp, h.nw, m.t.eps, b.normed });
-        r.enc.dispatchThreads(mtl.Size.of(WIDE, rows, 1), mtl.Size.of(256, 1, 1));
+        r.enc.dispatchThreads(mtl.Size.of(f.seam.w, rows, 1), mtl.Size.of(256, 1, 1));
         p.barrier();
         const nd = h.down.n;
         if (p.skip & 8 == 0) f.seam.laneMany(r, &h.down, &f.many, b.normed, rows, b.dn, nd) catch f.miss();
@@ -76,27 +76,27 @@ pub const Fitq = struct {
         r.enc.setBuffer(inj.b, inj.off, 3);
         r.enc.dispatchThreads(mtl.Size.of(nd, rows, 1), mtl.Size.of(256, 1, 1));
         p.barrier();
-        if (p.skip & 8 == 0) f.seam.laneMany(r, &h.up, &f.many, b.hact, rows, b.up, WIDE) catch f.miss();
+        if (p.skip & 8 == 0) f.seam.laneMany(r, &h.up, &f.many, b.hact, rows, b.up, f.seam.w) catch f.miss();
         p.bind(p.pl[2], &.{ b.up, b.normed, b.mixed });
-        r.enc.dispatchThreads(mtl.Size.of(D, rows, 1), mtl.Size.of(256, 1, 1));
+        r.enc.dispatchThreads(mtl.Size.of(f.seam.d, rows, 1), mtl.Size.of(256, 1, 1));
         p.barrier();
     }
 
     /// The routed experts over the chunk's sorted slots (b.xs, first slots b.off) into b.ds in slot order.
     pub fn routed(f: *Fitq, p: *Prompt, x: *const seam_mod.Experts, pairs: usize) !void {
         const b = &p.b;
-        try fx.encodeSorted(x.pipes, p.r.enc, x.tables, &f.work, .{ .x = view(b.xs), .ldx = D, .off = view(b.off), .pairs = @intCast(pairs), .out = view(b.ds), .ldo = D, .gemm = f.seam.gemm, .experts = seam_mod.EXPERTS, .barriers = !p.r.serial });
+        try fx.encodeSorted(x.pipes, p.r.enc, x.tables, &f.work, .{ .x = view(b.xs), .ldx = f.seam.d, .off = view(b.off), .pairs = @intCast(pairs), .out = view(b.ds), .ldo = f.seam.d, .gemm = f.seam.gemm, .experts = f.seam.n_experts, .barriers = !p.r.serial });
         p.barrier();
     }
 
-    /// The shared expert over the chunk's rows into slot 10 of b.ydown [rows][11][D].
+    /// The shared expert over the chunk's rows into the last slot of b.ydown [rows][topk + 1][D].
     pub fn shared(f: *Fitq, p: *Prompt, x: *const seam_mod.Experts, rows: usize) void {
         const b = &p.b;
         const r = p.r;
-        const W = seam_mod.WIDTH;
-        f.seam.laneMany(r, &x.shared_gu, &f.many, b.mixed, rows, b.g, 2 * W) catch return f.miss();
-        f.seam.swigluRows(r, b.g, b.sa, rows);
-        f.seam.laneMany(r, &x.shared_down, &f.many, b.sa, rows, b.ydown.at(10 * D * 2), 11 * D) catch f.miss();
+        const sm = f.seam;
+        sm.laneMany(r, &x.shared_gu, &f.many, b.mixed, rows, b.g, 2 * sm.width) catch return f.miss();
+        sm.swigluRows(r, b.g, b.sa, rows);
+        sm.laneMany(r, &x.shared_down, &f.many, b.sa, rows, b.ydown.at(@as(usize, sm.topk) * sm.d * 2), (sm.topk + 1) * sm.d) catch f.miss();
     }
 
     /// The chunk's n-gram rows (layer 1) from the file's table into b.emb.
@@ -119,7 +119,7 @@ pub fn initRows(r: *fz.Run, header: []const u8, m: *const Model, comptime step: 
     const seam = r.fitq orelse return error.FitqPromptNoSeam;
     const f = try r.arena.create(Fitq);
     // the routed calls' threadgroup count, from the drafting layer's experts, else (a slice load without it) the
-    const ex = m.mtp.fitq_ex orelse for (m.layers) |L| {
+    const ex = m.mtp.fitq_ex orelse for (m.layers[0..r.shape.layers]) |L| {
         if (L.fitq_ex) |x| break x;
     } else return error.FitqPromptNoSeam;
     const groups = ex.pipes.groups;
@@ -129,7 +129,7 @@ pub fn initRows(r: *fz.Run, header: []const u8, m: *const Model, comptime step: 
     f.* = .{
         .seam = seam,
         .many = try seam_mod.Many.init(r, rows, xq_bytes, step, groups),
-        .work = try fx.Work.init(r.device, .{ .experts = seam_mod.EXPERTS, .dims = D, .width = seam_mod.WIDTH, .gu_rot_in = 0, .dn_rot_in = 0 }, step, seam_mod.TOPK),
+        .work = try fx.Work.init(r.device, .{ .experts = seam.n_experts, .dims = seam.d, .width = seam.width, .gu_rot_in = 0, .dn_rot_in = 0 }, step, seam.topk),
     };
     const scratch = f.many.bytes() + f.work.buf.length();
     if (scratch > place.promptScratch(step)) {
@@ -148,7 +148,7 @@ pub fn initRows(r: *fz.Run, header: []const u8, m: *const Model, comptime step: 
             return .{ b, b, b };
         }
     }.of;
-    for (&m.layers, 0..) |*L, i| {
+    for (m.layers[0..r.shape.layers], 0..) |*L, i| {
         p.proj[i] = try slot(f, r.arena, marks, &next, L.proj);
         p.out[i] = try slot(f, r.arena, marks, &next, L.out);
     }

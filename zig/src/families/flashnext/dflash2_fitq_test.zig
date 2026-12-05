@@ -68,7 +68,7 @@ test "Flash Next context: FITQ int8row embed 1-stream DFlash2 vs 4-stream target
     try t.expectEqual(seam.EmbedKind.i8, try seam.embedKind(Rec{ .kind = .int8row }));
     try t.expectEqual(seam.EmbedKind.bf16, try seam.embedKind(Rec{ .kind = .exact, .dtype = .bf16 }));
     // Planted red controls: wrong width, wrong rank, or unsupported kind must fail embedKind.
-    try t.expectError(error.FitqUnexpectedRecord, seam.embedKind(Rec{ .kind = .int8row, .shape = .{ 248320, 2048, 1, 1 } }));
+    try t.expectError(error.FitqUnexpectedRecord, seam.embedKind(Rec{ .kind = .int8row, .shape = .{ 248320, 1000, 1, 1 } }));
     try t.expectError(error.FitqUnexpectedRecord, seam.embedKind(Rec{ .kind = .int8row, .rank = 1 }));
     try t.expectError(error.FitqUnexpectedRecord, seam.embedKind(Rec{ .kind = .plain8 }));
     try t.expectError(error.FitqUnexpectedRecord, seam.embedKind(Rec{ .kind = .exact, .dtype = .f32 }));

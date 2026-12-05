@@ -20,12 +20,11 @@ const Lane = replay.Lane;
 const Load = device_mod.Load;
 const Record = fitq.Record;
 
-const D = seam_mod.D;
-const WIDE = seam_mod.W;
+// 125B sizes bound the arrays; the live geometry is r.shape (through the Seam's d/width/experts/topk).
 const LAYERS = replay.LAYERS;
 comptime {
-    if (names.D != D or names.WIDTH != seam_mod.WIDTH or names.EXPERTS != seam_mod.EXPERTS or names.LAYERS != LAYERS)
-        @compileError("fitq_admit's Flash Next sizes differ from the engine's");
+    if (names.D != seam_mod.D or names.WIDTH != seam_mod.WIDTH or names.EXPERTS != seam_mod.EXPERTS or names.LAYERS != LAYERS)
+        @compileError("fitq_admit's Flash Next upper bounds differ from the engine's");
 }
 
 pub const Error = error{ FitqRecordMissing, FitqUnexpectedRecord, AmbiguousNormStorage };
@@ -312,14 +311,17 @@ pub const B = struct {
     /// A layer's routed experts (and shared expert folded as #512 on M5+ when compatible).
     fn experts(b: *B, stem: []const u8) !*const seam_mod.Experts {
         const E = seam_mod.EXPERTS;
-        const sstride: u32 = (seam_mod.WIDTH + 31) / 32;
+        const ne: usize = b.seam.n_experts;
+        const D = b.seam.d;
+        const width = b.seam.width;
+        const sstride: u32 = (width + 31) / 32;
         var gu_descs: [E + 1]fx.MoeW = undefined;
         var dn_descs: [E + 1]fx.MoeW = undefined;
         var dn_sign_src: [E + 1]?seam_mod.View = @splat(null);
         // codes may differ per expert; shapes, rot_in and gate_up's input signs must be the layer's
-        var layer: expert_layer.Layer = .{ .dims = D, .width = seam_mod.WIDTH };
+        var layer: expert_layer.Layer = .{ .dims = D, .width = width };
         var gu_signs: ?seam_mod.View = null;
-        for (0..E) |e| {
+        for (0..ne) |e| {
             for ([_]expert_layer.Kind{ .gate_up, .down }, 0..) |kind, j| {
                 const r = try b.rec("{s}.mlp.experts.{d}.{s}", .{ stem, e, @tagName(kind) });
                 const mx = try b.matrix(r);
@@ -345,19 +347,19 @@ pub const B = struct {
                 const sg = try b.matrix(sg_r);
                 const su = try b.matrix(su_r);
                 const sd = try b.matrix(sd_r);
-                if (sg.m.n == seam_mod.WIDTH and su.m.n == seam_mod.WIDTH and sg.m.k == D and sd.m.n == D and sd.m.k == seam_mod.WIDTH and
+                if (sg.m.n == width and su.m.n == width and sg.m.k == D and sd.m.n == D and sd.m.k == width and
                     codedCompat(sg.m, sg.signs, su.m, su.signs) and sg.m.rot_in == rot[0] and sd.m.rot_in == rot[1] and sameView(sg.signs, gu_signs))
                 {
                     const cat = try b.concatCoded(&.{ sg.m, su.m });
                     shared_buf = cat.buf;
-                    gu_descs[E] = try fx.descriptor(cat.m);
-                    dn_descs[E] = try fx.descriptor(sd.m);
-                    dn_sign_src[E] = sd.signs;
+                    gu_descs[ne] = try fx.descriptor(cat.m);
+                    dn_descs[ne] = try fx.descriptor(sd.m);
+                    dn_sign_src[ne] = sd.signs;
                     fused_shared = true;
                 }
             }
         }
-        const E_tab: usize = if (fused_shared) E + 1 else E;
+        const E_tab: usize = if (fused_shared) ne + 1 else ne;
         const tbl = try b.r.buffer(2 * E_tab * @sizeOf(fx.MoeW));
         const descs = std.mem.bytesAsSlice(fx.MoeW, tbl.contents()[0 .. 2 * E_tab * @sizeOf(fx.MoeW)]);
         @memcpy(descs[0..E_tab], gu_descs[0..E_tab]);
@@ -375,14 +377,14 @@ pub const B = struct {
             const p = try b.r.arena.create(fx.Pipelines);
             var opts = b.seam.opts;
             opts.code_mask = mask;
-            p.* = try fx.Pipelines.load(b.r.arena, b.r.device, .{ .experts = @intCast(E_tab), .dims = D, .width = seam_mod.WIDTH, .gu_rot_in = rot[0], .dn_rot_in = rot[1] }, opts, b.groups);
+            p.* = try fx.Pipelines.load(b.r.arena, b.r.device, .{ .experts = @intCast(E_tab), .dims = D, .width = width, .gu_rot_in = rot[0], .dn_rot_in = rot[1] }, opts, b.groups);
             try b.pipes.put(b.r.arena, key, p);
             break :blk p;
         };
         // routed code order 0..E-1 with fused #512 last so encodeSorted(E=512) stays in bounds
         var ids: [E + 1]i32 = undefined;
-        const order: ?seam_mod.View = if (fx.codeOrder(descs[0..E], descs[E_tab .. E_tab + E], ids[0..E])) blk: {
-            if (fused_shared) ids[E] = E;
+        const order: ?seam_mod.View = if (fx.codeOrder(descs[0..ne], descs[E_tab .. E_tab + ne], ids[0..ne])) blk: {
+            if (fused_shared) ids[ne] = @intCast(ne);
             const obuf = try b.r.buffer(E_tab * 4);
             @memcpy(obuf.contents()[0 .. E_tab * 4], std.mem.sliceAsBytes(ids[0..E_tab]));
             break :blk .{ .buffer = obuf };
@@ -401,11 +403,11 @@ pub const B = struct {
 };
 
 /// pack.normsAroundOne over the file's attention hc_norm records: gamma (around one) or gamma - 1 (around zero).
-fn aroundOne(l: *Load, slice: bool) !bool {
+fn aroundOne(l: *Load, slice: bool, layers: usize) !bool {
     var means: [LAYERS]f64 = undefined;
     var n: usize = 0;
     var above: usize = 0;
-    for (0..LAYERS) |i| {
+    for (0..layers) |i| {
         var buf: [128]u8 = undefined;
         const r = try l.file.index.lookup(try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{i}), null) orelse {
             if (slice) continue;
@@ -441,8 +443,9 @@ pub fn model(gpa: std.mem.Allocator, io: std.Io, r: *Run, m: *Model, dir: []cons
     seam.gemm = .tile2;
     if (seam.opts.mpp) std.log.info("flash next FITQ: int8 matrix-unit kernels, prompt chunks on the {t} gemm", .{seam.gemm});
     const work = try r.arena.create(fx.Work);
-    work.* = try fx.Work.init(r.device, .{ .experts = seam_mod.EXPERTS, .dims = D, .width = seam_mod.WIDTH, .gu_rot_in = 0, .dn_rot_in = 0 }, seam_mod.MAXR, seam_mod.TOPK + 1);
-    if (seam.opts.mpp) try work.addSplit(r.device, .{ .experts = seam_mod.EXPERTS, .dims = D, .width = seam_mod.WIDTH, .gu_rot_in = 0, .dn_rot_in = 0 });
+    const geo: fx.Geometry = .{ .experts = seam.n_experts, .dims = seam.d, .width = seam.width, .gu_rot_in = 0, .dn_rot_in = 0 };
+    work.* = try fx.Work.init(r.device, geo, seam_mod.MAXR, seam.topk + 1);
+    if (seam.opts.mpp) try work.addSplit(r.device, geo);
     seam.ksplit = 0;
     r.fitq = seam;
     r.fitq_work = work;
@@ -458,11 +461,11 @@ pub fn model(gpa: std.mem.Allocator, io: std.Io, r: *Run, m: *Model, dir: []cons
         };
         if (c) |code| routed_mask |= code.maskBit();
     }
-    var b: B = .{ .r = r, .l = l, .seam = seam, .around_one = try aroundOne(l, slice), .groups = groups, .routed_mask = routed_mask };
+    var b: B = .{ .r = r, .l = l, .seam = seam, .around_one = try aroundOne(l, slice, r.shape.layers), .groups = groups, .routed_mask = routed_mask };
     var buf: [128]u8 = undefined;
-    for (0..LAYERS) |i| {
+    for (0..r.shape.layers) |i| {
         const stem = try r.arena.dupe(u8, try std.fmt.bufPrint(&buf, "model.language_model.layers.{d}", .{i}));
-        const linear = i % 4 != 3;
+        const linear = r.shape.isLinearLayer(i);
         if (slice and try l.file.index.lookup(try std.fmt.allocPrint(r.arena, "{s}.attn_hyper_connection.hc_norm.weight", .{stem}), null) == null) {
             m.layers[i] = .{ .ahc = undefined, .mhc = undefined, .linear = linear, .proj = .{}, .out = .{}, .router = undefined, .ex = undefined };
             continue;
@@ -523,9 +526,9 @@ pub fn model(gpa: std.mem.Allocator, io: std.Io, r: *Run, m: *Model, dir: []cons
     // the drafting layer is optional (--mtp omit or slice load without drafting)
     const mx = &m.mtp;
     if (!opt.drafting or try l.file.index.lookup("mtp.pre_fc_norm_embedding.weight", null) == null) {
-        mx.ahc = std.mem.zeroes(Hc);
-        mx.mhc = std.mem.zeroes(Hc);
-        mx.mix = std.mem.zeroes(Hc);
+        // no drafting layer: its hyper-connections stay empty (no FITQ lanes; the MLX buffers are never read)
+        const none: Hc = .{ .scale = undefined, .dw = undefined, .ds = undefined, .db = undefined, .uw = undefined, .us = undefined, .ub = undefined };
+        mx.ahc, mx.mhc, mx.mix = .{ none, none, none };
         mx.proj, mx.out, mx.fce, mx.fch, mx.draft = .{ .{}, .{}, .{}, .{}, .{} };
         mx.ids_n = 0;
         mx.xw = null;
