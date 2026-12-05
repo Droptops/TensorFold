@@ -61,7 +61,7 @@ pub const Pipelines = struct {
     }
 
     pub fn deinit(p: *Pipelines) void {
-        inline for (@typeInfo(Pipelines).@"struct".fields) |f| @field(p, f.name).deinit();
+        inline for (@typeInfo(Pipelines).@"struct".field_names) |name| @field(p, name).deinit();
     }
 };
 
@@ -159,7 +159,7 @@ const Scratch = struct {
     }
 
     fn deinit(s: *Scratch) void {
-        inline for (@typeInfo(Scratch).@"struct".fields) |f| @field(s, f.name).deinit();
+        inline for (@typeInfo(Scratch).@"struct".field_names) |name| @field(s, name).deinit();
     }
 };
 

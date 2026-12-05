@@ -58,7 +58,7 @@ pub const Loaded = struct {
 };
 
 fn expectTensor(c: *ck.Checkpoint, used: *std.StringHashMapUnmanaged(void), gpa: std.mem.Allocator, name: []const u8, shape: []const usize) !ck.Tensor {
-    const t = c.get(name) orelse return error.MissingDFlash2Tensor;
+    const t = c.get(name) catch return error.MissingDFlash2Tensor;
     if (t.dtype != .bf16 or t.rank != shape.len) return error.UnexpectedDFlash2Tensor;
     for (shape, 0..) |dim, i| if (t.shape[i] != dim) return error.UnexpectedDFlash2Tensor;
     try used.put(gpa, name, {});
