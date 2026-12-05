@@ -333,7 +333,13 @@ pub fn standard(a: std.mem.Allocator) !Fixture {
 
 /// Writes `model.fitq` plus `config.json` and `tokenizer.json` with `meta.source_files`.
 pub fn folder(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, f: *Fixture, t: Tamper) !void {
-    const files = [_]Field{ .{ .key = "config.json", .text = "{\"model_type\":\"test\"}" }, .{ .key = "tokenizer.json", .text = "{}" } };
+    return folderWith(a, io, dir, f, t, &default_source_files);
+}
+
+pub const default_source_files = [_]Field{ .{ .key = "config.json", .text = "{\"model_type\":\"test\"}" }, .{ .key = "tokenizer.json", .text = "{}" } };
+
+/// `folder` with the given source files (name, contents) written and listed.
+pub fn folderWith(a: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, f: *Fixture, t: Tamper, files: []const Field) !void {
     var entries: std.ArrayList(Field) = .empty;
     for (files) |x| {
         try dir.writeFile(io, .{ .sub_path = x.key, .data = x.text });

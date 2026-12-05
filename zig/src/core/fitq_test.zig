@@ -501,6 +501,46 @@ test "FITQ 1.0 reader: a model folder's source files are verified, through the f
     }
 }
 
+test "FITQ 1.0 reader: fitq_stats.json may be absent, but a present one must match; other source files stay required" {
+    const io = std.testing.io;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const files = fixture.default_source_files ++ [_]fixture.Field{.{ .key = "fitq_stats.json", .text = "{\"layers\":[1,2,3]}" }};
+    var f = try fixture.standard(a);
+    try fixture.folderWith(a, io, tmp.dir, &f, .{}, &files);
+    var buf: [128]u8 = undefined;
+    const dir = (try tmpPath(&buf, tmp, ""))[0 .. 16 + tmp.sub_path.len];
+    var why: fitq.Why = .{};
+
+    // Present and matching: loads, and is listed.
+    var file = try fitq.File.open(std.testing.allocator, io, dir, .{ .why = &why });
+    try std.testing.expectEqual(@as(usize, 3), file.source_files.len);
+    file.close(io);
+
+    // Present but wrong (same size, different bytes; then different size): refused.
+    try tmp.dir.writeFile(io, .{ .sub_path = "fitq_stats.json", .data = "{\"layers\":[1,2,4]}" });
+    try std.testing.expectError(error.SourceFileMismatch, fitq.File.open(std.testing.allocator, io, dir, .{ .why = &why }));
+    try std.testing.expect(std.mem.indexOf(u8, why.text(), "meta.source_files['fitq_stats.json']: sha256 does not match") != null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fitq_stats.json", .data = "{}" });
+    try std.testing.expectError(error.SourceFileMismatch, fitq.File.open(std.testing.allocator, io, dir, .{ .why = &why }));
+
+    // Missing: loads, and is left out of the verified list.
+    try tmp.dir.deleteFile(io, "fitq_stats.json");
+    file = try fitq.File.open(std.testing.allocator, io, dir, .{ .why = &why });
+    try std.testing.expectEqual(@as(usize, 2), file.source_files.len);
+    for (file.source_files) |sf| try std.testing.expect(!std.mem.eql(u8, sf.name, "fitq_stats.json"));
+    file.close(io);
+
+    // Any other missing source file is still refused, naming the optional files.
+    try tmp.dir.deleteFile(io, "tokenizer.json");
+    try std.testing.expectError(error.SourceFileMissing, fitq.File.open(std.testing.allocator, io, dir, .{ .why = &why }));
+    try std.testing.expect(std.mem.indexOf(u8, why.text(), "meta.source_files['tokenizer.json']: missing") != null);
+    try std.testing.expect(std.mem.indexOf(u8, why.text(), "only fitq_stats.json may be absent") != null);
+}
+
 test "FITQ 1.0 reader: folder with unique branded .fitq opens and verifies cleanly" {
     const io = std.testing.io;
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

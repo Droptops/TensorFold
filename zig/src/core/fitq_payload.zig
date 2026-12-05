@@ -136,16 +136,28 @@ pub const SourceFile = struct {
     sha256: [32]u8,
 };
 
-/// `meta.source_files` checked against the files in `folder`, every listed file (none when absent).
+/// `meta.source_files` the engine never reads to load, so a public pack may leave them out.
+/// A listed one that is present must still match its size and sha256.
+pub const optional_source_files = [_][]const u8{"fitq_stats.json"};
+
+pub fn optionalSourceFile(name: []const u8) bool {
+    for (optional_source_files) |o| if (std.mem.eql(u8, name, o)) return true;
+    return false;
+}
+
+/// `meta.source_files` checked against the files in `folder`: every listed file that is present
+/// (none when absent). Only `optional_source_files` may be missing; they are left out of the result.
 pub fn sourceFiles(arena: std.mem.Allocator, io: Io, folder: []const u8, meta: json.Node, why: ?*Why) ![]const SourceFile {
     const sf = meta.get("source_files") orelse return &.{};
     const list = sf.object() orelse return refuse(why, error.BadSourceFiles, "meta.source_files: not an object", .{});
-    const out = try arena.alloc(SourceFile, list.len);
+    const all = try arena.alloc(SourceFile, list.len);
+    var kept: usize = 0;
     var dir = Io.Dir.cwd().openDir(io, folder, .{}) catch return refuse(why, error.SourceFileMissing, "meta.source_files: folder {s} not readable", .{folder});
     defer dir.close(io);
     const buf = try arena.alloc(u8, 1 << 20);
     defer arena.free(buf);
-    for (list, out) |m, *o| {
+    for (list) |m| {
+        const o = &all[kept];
         if (!plainName(m.key))
             return refuse(why, error.BadSourceFiles, "meta.source_files['{s}']: not a plain file name (letters, digits, _ . -; not ., .. or *.fitq)", .{m.key});
         const e = m.node.object();
@@ -155,7 +167,10 @@ pub fn sourceFiles(arena: std.mem.Allocator, io: Io, folder: []const u8, meta: j
             return refuse(why, error.BadSourceFiles, "meta.source_files['{s}']: not {{\"bytes\": integer >= 0, \"sha256\": 64 lowercase hex}}", .{m.key});
         o.* = .{ .name = m.key, .bytes = bytes.?.uint().?, .sha256 = digestOf(sha.?.string().?) };
         var file = dir.openFile(io, m.key, .{}) catch |err| switch (err) {
-            error.FileNotFound => return refuse(why, error.SourceFileMissing, "meta.source_files['{s}']: missing beside the weights file", .{m.key}),
+            error.FileNotFound => {
+                if (optionalSourceFile(m.key)) continue;
+                return refuse(why, error.SourceFileMissing, "meta.source_files['{s}']: missing beside the weights file (only {s} may be absent)", .{ m.key, optional_note });
+            },
             else => return err,
         };
         defer file.close(io);
@@ -170,9 +185,16 @@ pub fn sourceFiles(arena: std.mem.Allocator, io: Io, folder: []const u8, meta: j
             at += n;
         }
         if (!std.mem.eql(u8, &h.finalResult(), &o.sha256)) return refuse(why, error.SourceFileMismatch, "meta.source_files['{s}']: sha256 does not match", .{m.key});
+        kept += 1;
     }
-    return out;
+    return all[0..kept];
 }
+
+const optional_note = blk: {
+    var s: []const u8 = "";
+    for (optional_source_files, 0..) |o, i| s = s ++ (if (i > 0) ", " else "") ++ o;
+    break :blk s;
+};
 
 /// Checks one record's tensor sha256 and value rules (scales, sign bits, pad bits, bool).
 fn values(e: *const Entry, payload: []const u8, digest: [32]u8, why: *Why) ?Refusal {
