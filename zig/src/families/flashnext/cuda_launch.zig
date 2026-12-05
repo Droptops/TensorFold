@@ -307,9 +307,20 @@ pub const Tri = struct {
         }, &.{ ci("DI", 128), ci("HALF", 32), ci("RATIO", 4), ci("MODE", 0), ci("S1", 11), ci("S2", 10) });
     }
 
-    /// attention._scores: rows' complete blocks scored; `nb` is the row stride (a multiple of 16), `blocks` the grid.
+    /// attention._scores (decode/verify): scalar bit-exact QSA scores at any row count.
     pub fn qsaScores(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
-        if (t.glue("_scores")) |g| return g.qsaScores(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg);
+        return t.qsaScoresPhase(iq, pooled, pos, sc, nb, rows, blocks, pg, false);
+    }
+
+    /// attention._scores (prompt prefill): allows BF16 TC (rows >= 16) unless TF_FLASHNEXT_QSA_TC=0.
+    pub fn qsaScoresPrompt(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
+        return t.qsaScoresPhase(iq, pooled, pos, sc, nb, rows, blocks, pg, true);
+    }
+
+    fn qsaScoresPhase(t: Tri, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg, is_prompt: bool) !void {
+        if (t.glue("_scores")) |g| {
+            return if (is_prompt) g.qsaScoresPrompt(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg) else g.qsaScores(t.s, iq, pooled, pos, sc, nb, rows, blocks, pg);
+        }
         if (pg.pt != 0) return error.PagedCapturedGlue;
         try t.run("_scores", .{ u(rows), cdiv(blocks, 64), 1 }, &.{
             p("IQ", "*bf16", iq),

@@ -261,7 +261,17 @@ pub const Glue = struct {
         try go(f, s, .{ rows / wt.index_ratio + 2, 1, 1 }, wt.index_dim, 0, &a);
     }
 
+    /// Scalar bit-exact QSA indexer scores (decode and speculative verify at any row count).
     pub fn qsaScores(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
+        return g.qsaScoresPhase(s, iq, pooled, pos, sc, nb, rows, blocks, pg, false);
+    }
+
+    /// Prompt-prefill QSA indexer scores: allows BF16 TC (rows >= 16) unless TF_FLASHNEXT_QSA_TC=0.
+    pub fn qsaScoresPrompt(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg) !void {
+        return g.qsaScoresPhase(s, iq, pooled, pos, sc, nb, rows, blocks, pg, true);
+    }
+
+    fn qsaScoresPhase(g: *const Glue, s: cuda.Stream, iq: u64, pooled: u64, pos: u64, sc: u64, nb: usize, rows: usize, blocks: usize, pg: Pg, is_prompt: bool) !void {
         if (wt.index_dim != 128 or wt.index_heads > 8) return error.RowShape;
         var a: cuda.Args = .{};
         ptrs(&a, &.{ iq, pooled, pos, sc });
@@ -269,9 +279,7 @@ pub const Glue = struct {
             // 8 rows (decode: 1, 2 or 4) and 256 blocks a CTA, every head, fn_qsa_scores' sums in its order (its bits)
             ints(&a, &.{ nb, wt.index_ratio, wt.index_top, rows });
             if (pg.pt != 0) a.add(pg);
-            // Keep multi-token verify bursts (<= 16 rows, e.g. DFlash2 k<=15 + anchor) on the
-            // scalar bit-exact path so verify matches M=1 decode bit-for-bit; prefill (>= 32) keeps TC.
-            if (g.bf16_hc_fast and fns_mod.qsaTcOn() and rows >= 32) {
+            if (is_prompt and g.bf16_hc_fast and fns_mod.qsaTcOn() and rows >= 16) {
                 const f_tc = if (pg.pt != 0) g.f.scores_tc_paged else g.f.scores_tc;
                 return go(f_tc, s, .{ cdiv(rows, 64), cdiv(blocks, 64), 1 }, 128, 0, &a);
             }

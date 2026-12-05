@@ -172,7 +172,13 @@ pub fn attnRows(self: anytype, lw: *const Layer, ai: usize, pa: u64, n: usize, a
             const sel = r0 - g0; // this block's rows in the selection buffers
             // rows past `top` complete blocks score theirs; _scores leaves the rest, so skip it when none is
             const score_blocks = if (self.hooks.sparse_pos_inv) nb else @min(nb, cdiv(ends, ratio));
-            if (ends / ratio > top) try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, score_blocks, pg);
+            if (ends / ratio > top) {
+                if (self.hooks.prompt and @hasDecl(@TypeOf(self.tri), "qsaScoresPrompt")) {
+                    try self.tri.qsaScoresPrompt(iq, pooled, pos, self.seq.scores, nb, m, score_blocks, pg);
+                } else {
+                    try self.tri.qsaScores(iq, pooled, pos, self.seq.scores, nb, m, score_blocks, pg);
+                }
+            }
             var a: cuda.Args = .{};
             a.add(self.seq.scores);
             a.add(pos);
