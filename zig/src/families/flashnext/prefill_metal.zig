@@ -91,10 +91,11 @@ pub fn chunk(b: anytype, stream: *lanes.Stream, i: usize, at: u32, n: u32) !void
     if (end == prompt.len) if (sample.active(stream.sampling)) |p| {
         s.first = try sample.first(b.e, &s.m, p, @intCast(prompt.len));
     };
+    const wide = s.m.r.shape.wide();
     for (ps[0..call.parts], 0..) |p, k| {
         const span = try fill.piece(at, n, call.parts, k, prompt.len);
         if (s.m.hasMtp()) try p.mtpKeys(&s.m, span.start, prompt[span.start + 1 ..][0..span.head_rows], p.last);
-        if (span.final) Session.copy(p.last.at((span.rows - 1) * fz.WIDE * 2), s.last, fz.WIDE * 2);
+        if (span.final) Session.copy(p.last.at((span.rows - 1) * wide * 2), s.last, wide * 2);
     }
 }
 
@@ -120,8 +121,10 @@ pub fn finish(b: anytype, stream: *lanes.Stream) !void {
     const s = &b.sessions[state.slot];
     if (s.m.pos != stream.prompt().len) return error.PromptIncomplete;
     if (s.m.state != 0 or s.m.state_row != 0) return error.PromptStateNotNormalized;
-    s.m.mtp.pos = stream.prompt().len - 1;
-    s.m.mtp.drafted = 0;
+    if (s.m.has_mtp) {
+        s.m.mtp.pos = stream.prompt().len - 1;
+        s.m.mtp.drafted = 0;
+    }
     const owner = state.owner;
     state.owner = null;
     dropImages(b, owner);
