@@ -18,14 +18,16 @@ comptime {
 }
 
 /// The instance a group takes: its mode and column tile (64, or the 32-column half tile).
-pub const Kind = enum { fp4, fp8, bf16, bf16_half };
-const kinds = [4]Kind{ .fp4, .fp8, .bf16, .bf16_half };
+pub const Kind = enum { fp4, fp8, bf16, bf16_half, bf16_bm32, bf16_bm32_half };
+const kinds = [6]Kind{ .fp4, .fp8, .bf16, .bf16_half, .bf16_bm32, .bf16_bm32_half };
 
-const symbols = [4][2][:0]const u8{
+const symbols = [6][2][:0]const u8{
     .{ "tf_qmmf_group_fp4", "tf_qmmf_group_fp4_c" },
     .{ "tf_qmmf_group_fp8", "tf_qmmf_group_fp8_c" },
     .{ "tf_qmmf_group_bf16", "tf_qmmf_group_bf16_c" },
     .{ "tf_qmmf_group_bf16_half", "tf_qmmf_group_bf16_half_c" },
+    .{ "tf_qmmf_group_bf16_bm32", "tf_qmmf_group_bf16_bm32_c" },
+    .{ "tf_qmmf_group_bf16_bm32_half", "tf_qmmf_group_bf16_bm32_half_c" },
 };
 
 fn shared(kind: Kind) u32 {
@@ -34,6 +36,8 @@ fn shared(kind: Kind) u32 {
         .fp8 => q.sharedBytes(.fp8, 16),
         .bf16 => q.sharedBytes(.bf16, 16),
         .bf16_half => q.halfShared(.bf16),
+        .bf16_bm32 => q.sharedBytes(.bf16, 32),
+        .bf16_bm32_half => q.half32Shared(),
     };
 }
 
@@ -76,9 +80,40 @@ pub fn plan(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape
     return .{ .kind = kind, .cluster = widest, .blocks = first, .segs = segs };
 }
 
+/// Decode-row grouped launch for m = 1..64 (m <= 16 delegates to plan(); 17..64 uses BF16 BM=32 with BN=32/64).
+pub fn planDecode(l: q.Lane, ws: []const q.Weight, outs: []const u64, m: usize) ?Shape {
+    if (m <= max_rows) return plan(l, ws, outs, m);
+    if (m > 64 or ws.len < 2 or ws.len > most or ws.len != outs.len) return null;
+    if (!l.clusters or l.fuse_split_n != 0) return null;
+    if (ws[0].mode != .bf16) return null;
+    const rows_t: u32 = @intCast((m + 31) / 32);
+    var half: ?bool = null;
+    var widest: u32 = 1;
+    for (ws, 0..) |w, i| {
+        if (w.mode != .bf16 or w.k != ws[0].k or w.k % q.group != 0 or w.n == 0 or w.npad % 64 != 0) return null;
+        for (outs[i + 1 ..]) |o| if (o == outs[i]) return null;
+        const p = q.planFor(m, w, l.clusters);
+        if (p.fused or p.reduce or p.cluster != (p.sk > 1) or l.usesPrompt(m, w)) return null;
+        const h = rows_t * ((w.n + 63) / 64) * p.sk < l.half_below;
+        if (half) |prev| if (prev != h) return null;
+        half = h;
+        widest = @max(widest, p.sk);
+    }
+    const cols: u32 = if (half.?) 32 else 64;
+    var segs: Segs = .{ .count = @intCast(ws.len) };
+    var first: u32 = 0;
+    for (ws, outs, 0..) |w, o, i| {
+        const sk = q.slices(w);
+        const tiles = rows_t * ((w.n + cols - 1) / cols);
+        segs.s[i] = .{ .w = w.codes, .bs = w.scales, .out = o, .scale = w.scale, .n = @intCast(w.n), .sk = @intCast(sk), .npad = @intCast(w.npad), .first = @intCast(first), .tiles = @intCast(tiles) };
+        first += (tiles * sk + widest - 1) / widest * widest;
+    }
+    return .{ .kind = if (half.?) .bf16_bm32_half else .bf16_bm32, .cluster = widest, .blocks = first, .segs = segs };
+}
+
 /// The grouped instances, from the lane's module.
 pub const Group = struct {
-    fns: [4][2]Function,
+    fns: [6][2]Function,
 
     pub fn load(l: *const q.Lane) !Group {
         var g: Group = undefined;

@@ -69,22 +69,39 @@ pub fn runWith(pass: anytype, st: cuda.Stream, native: anytype, n: usize, keep_b
     if (sh[0].fitq != null and sh[1].fitq != null) return @import("cuda_fitq_pass.zig").shared(pass, st, native, n, keep_bf16);
     const s = pass.s;
     const glue = pass.tri.own orelse return error.NativeGlueRequired;
-    const gate_n: usize = if (sh[0].fitq) |fg| blk: {
-        const kit = pass.k.fitq orelse return error.UnsupportedQuantization;
-        try kit.runSide(st, try kit.table(fg.first(), s.shared_gate), s.mixed, n);
-        break :blk sh[0].n;
-    } else blk: {
+    const gate_n: usize = if (sh[0].fitq == null and sh[1].fitq == null) blk: {
         const gate = sh[0].native orelse return error.UnexpectedTensor;
-        try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, gate, s.shared_gate, s.native_part, .bf16);
-        break :blk gate.n;
-    };
-    if (sh[1].fitq) |fu| {
-        const kit = pass.k.fitq orelse return error.UnsupportedQuantization;
-        try kit.runSide(st, try kit.table(fu.first(), s.shared_up), s.mixed, n);
-    } else {
         const up = sh[1].native orelse return error.UnexpectedTensor;
+        if (pass.k.native_lane.group) |grp| {
+            if (gate.k == pass.s.hidden and up.k == pass.s.hidden) {
+                if (cuda.qmmf_group.planDecode(pass.k.native_lane, &.{ gate, up }, &.{ s.shared_gate, s.shared_up }, n)) |shape| {
+                    try grp.launch(st, s.mixed, n, pass.s.hidden, shape, pass.k.native_lane.pdl);
+                    break :blk gate.n;
+                }
+            }
+        }
+        try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, gate, s.shared_gate, s.native_part, .bf16);
         try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, up, s.shared_up, s.native_part, .bf16);
-    }
+        break :blk gate.n;
+    } else blk: {
+        const gn: usize = if (sh[0].fitq) |fg| inner: {
+            const kit = pass.k.fitq orelse return error.UnsupportedQuantization;
+            try kit.runSide(st, try kit.table(fg.first(), s.shared_gate), s.mixed, n);
+            break :inner sh[0].n;
+        } else inner: {
+            const gate = sh[0].native orelse return error.UnexpectedTensor;
+            try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, gate, s.shared_gate, s.native_part, .bf16);
+            break :inner gate.n;
+        };
+        if (sh[1].fitq) |fu| {
+            const kit = pass.k.fitq orelse return error.UnsupportedQuantization;
+            try kit.runSide(st, try kit.table(fu.first(), s.shared_up), s.mixed, n);
+        } else {
+            const up = sh[1].native orelse return error.UnexpectedTensor;
+            try pass.k.nativeMatmul(st, s.mixed, pass.s.hidden, n, up, s.shared_up, s.native_part, .bf16);
+        }
+        break :blk gn;
+    };
     try glue.sharedSwiGLU(st, s.shared_gate, s.shared_up, s.shared_act, n, gate_n);
     try downWith(pass, st, s.shared_act, native, n, keep_bf16);
 }

@@ -110,6 +110,32 @@ pub fn halfSymbol(comptime mode: Mode, comptime cluster: bool, comptime wide: bo
     return std.fmt.comptimePrint(name, .{ @backingInt(mode), @intFromBool(wide), @intFromBool(cluster) });
 }
 
+/// The 16-row narrow 8-column BF16 tile (1 warp, zero __syncthreads): plain, then with a cluster.
+pub fn narrow8Symbol(comptime cluster: bool, comptime wide: bool) [:0]const u8 {
+    const name = "_ZN7tf_qmmf11qmmf_kernelILi4ELi16ELi8ELi1ELi1ELi4ELb{d}ELb{d}ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+    return std.fmt.comptimePrint(name, .{ @intFromBool(wide), @intFromBool(cluster) });
+}
+
+/// The 32-row half tile (32 columns a block, BF16): plain, then with a cluster.
+pub fn half32Symbol(comptime cluster: bool, comptime wide: bool) [:0]const u8 {
+    const name = "_ZN7tf_qmmf11qmmf_kernelILi4ELi32ELi32ELi1ELi4ELi4ELb{d}ELb{d}ELb0EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
+    return std.fmt.comptimePrint(name, .{ @intFromBool(wide), @intFromBool(cluster) });
+}
+
+/// Dynamic shared bytes of the 16x8 BF16 narrow tile (4 stages of 16 rows + 8 BF16 weight columns).
+pub fn narrow8Shared() u32 {
+    const stage: u32 = (16 * group * 2 + 8 * group * 2 + 127) / 128 * 128;
+    const partials: u32 = 1 * 1 * 4 * 32 * 4;
+    return @max(4 * stage, partials);
+}
+
+/// Dynamic shared bytes of the 32x32 BF16 half tile (4 stages of 32 rows + 32 BF16 weight columns).
+pub fn half32Shared() u32 {
+    const stage: u32 = (32 * group * 2 + 32 * group * 2 + 127) / 128 * 128;
+    const partials: u32 = 2 * 1 * 4 * threads * 4;
+    return @max(4 * stage, partials);
+}
+
 /// Dynamic shared bytes of the half tile: a stage holds half the weights (and scales) of the 64-column tile's.
 pub fn halfShared(mode: Mode) u32 {
     const w: u32 = if (mode == .bf16) 32 * group * 2 else if (mode == .fp4) 32 * group / 2 else 32 * group;
@@ -122,8 +148,9 @@ pub fn halfShared(mode: Mode) u32 {
 /// MXFP8/BF16 decode calls take half tiles below this many 64-column blocks (TF_QMMF_HALF_BELOW; 0 never): same sums.
 pub const half_below_default: usize = 96;
 
-fn halfBelow() !usize {
-    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", half_below_default);
+fn halfBelow(sms: usize) !usize {
+    const def: usize = if (sms >= 160) 2 * sms else half_below_default;
+    return @import("sys").environment.read(usize, "TF_QMMF_HALF_BELOW", def);
 }
 
 pub fn halfModeIndex(mode: Mode) ?usize {
@@ -192,6 +219,10 @@ pub const Lane = struct {
     reduce_cols: ?Function = null, // tf_qmmf_reduce_cols (load() sets it): matmulCols' reduce into strided rows
     half: [2][2][2]Function, // by halfModeIndex, Out, then plain / cluster
     half_n: ?@import("qmmf_half.zig").Set = null, // TF_QMMF_HALF_BN: FP4, FP8 and FP8G half tiles too
+    narrow8_bf16: ?[2][2]Function = null, // BF16 BM=16 BN=8 1-warp (Out, cluster) for narrow/small-grid SM fill
+    half_bm32: ?[2][2]Function = null, // BF16 BM=32 BN=32 (Out, cluster) for c=17..64 wide-SM fill
+    shared_down32_half: ?Function = null, // tf_qmmf_shared32_half (BM=32 BN=32 strided FP32)
+    group: ?@import("qmmf_group.zig").Group = null, // grouped same-input projections (e.g. shared gate+up)
     half_below: usize = half_below_default,
     shared_down: [4]Function = undefined,
     /// Output columns from which this lane fuses a split-K cluster call; 0 keeps its original schedule.
@@ -235,6 +266,30 @@ pub const Lane = struct {
             f.* = try mod.function(name);
             try f.allowDynamicShared(sharedBytes(.bf16, 64));
         }
+        {
+            const sh32h = try mod.function("tf_qmmf_shared32_half");
+            try sh32h.allowDynamicShared(half32Shared());
+            l.shared_down32_half = sh32h;
+        }
+        {
+            var n8: [2][2]Function = undefined;
+            inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
+                const f = try mod.function(narrow8Symbol(cl, wide));
+                try f.allowDynamicShared(narrow8Shared());
+                n8[oi][ci] = f;
+            };
+            l.narrow8_bf16 = n8;
+        }
+        {
+            var h32: [2][2]Function = undefined;
+            inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ false, true }, 0..) |cl, ci| {
+                const f = try mod.function(half32Symbol(cl, wide));
+                try f.allowDynamicShared(half32Shared());
+                h32[oi][ci] = f;
+            };
+            l.half_bm32 = h32;
+        }
+        if (l.clusters) l.group = try @import("qmmf_group.zig").Group.load(&l);
         inline for (.{ Mode.mxfp8, Mode.bf16 }, 0..) |mode, mi| inline for (.{ false, true }, 0..) |wide, oi| inline for (.{ 16, 32 }, 0..) |bm, bi| {
             const f = try mod.function(symbol(mode, bm, false, true, wide));
             try f.allowDynamicShared(sharedBytes(mode, bm));
@@ -244,7 +299,16 @@ pub const Lane = struct {
             l.many[i] = try mod.function(name);
             try l.many[i].allowDynamicShared(sharedBytes(.fp4, row_tiles[i / 2]));
         }
-        l.half_below = try halfBelow();
+        var sms: usize = 0;
+        {
+            var dev: abi.Device = 0;
+            if (d.api.cuCtxGetDevice(&dev) == 0) {
+                var cnt: c_int = 0;
+                if (d.api.cuDeviceGetAttribute(&cnt, .multiprocessor_count, dev) == 0 and cnt > 0)
+                    sms = @intCast(cnt);
+            }
+        }
+        l.half_below = try halfBelow(sms);
         if (capability_major >= 8) {
             l.bf16_narrow8 = try mod.function("tf_qmmf_bf16_narrow8_bm64");
             const w4 = try mod.function("tf_qmmf_bf16_narrow48_wk4");
@@ -427,6 +491,62 @@ pub const Lane = struct {
         const hm = halfModeIndex(w.mode);
         // fuse_split_n: a cluster call this wide on the fused form (row tile 64: the fused instance), one block a tile
         const fs = l.fuse_split_n != 0 and p.cluster and w.n >= l.fuse_split_n and hm != null;
+        if (l.narrow8_bf16) |n8| if (w.mode == .bf16 and !p.fused and !fs and !prompt and m <= 64 and w.npad % 64 == 0 and
+            (w.n <= 8 or (w.n <= 64 and ((m + 15) / 16) * ((w.n + 63) / 64) * p.sk < l.half_below)))
+        {
+            const bm8: usize = 16;
+            const rt8 = (m + bm8 - 1) / bm8;
+            const bnd8 = @max(1, @min(rt8, (12 << 20) / (bm8 * w.k * 2)));
+            var a8: launch_.Args = .{};
+            a8.add(x);
+            a8.add(w.codes);
+            a8.add(w.scales);
+            a8.add(w.scale);
+            a8.add(y);
+            a8.add(if (p.reduce) part else @as(u64, 0));
+            a8.add(@as(i32, @intCast(m)));
+            a8.add(@as(i32, @intCast(w.n)));
+            a8.add(@as(i32, @intCast(w.k)));
+            a8.add(@as(i32, @intCast(p.sk)));
+            a8.add(@as(i32, @intCast(w.npad)));
+            a8.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+            a8.add(@as(i32, @intCast(bnd8)));
+            return launch_.launch(n8[@backingInt(out)][@intFromBool(p.cluster)], .{
+                .grid = .{ .x = @intCast(rt8 * ((w.n + 7) / 8)), .y = 1, .z = p.sk },
+                .block = .{ .x = 32, .y = 1, .z = 1 },
+                .shared = narrow8Shared(),
+                .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+                .pdl = l.pdl,
+            }, s, &a8);
+        };
+        if (l.half_bm32) |h32| if (w.mode == .bf16 and !p.fused and !fs and !prompt and p.bm >= 32 and m <= 64 and w.npad % 64 == 0 and
+            ((m + 31) / 32) * ((w.n + 63) / 64) * p.sk < l.half_below)
+        {
+            const bm32: usize = 32;
+            const rt32 = (m + bm32 - 1) / bm32;
+            const bnd32 = @max(1, @min(rt32, (12 << 20) / (bm32 * w.k * 2)));
+            var a32: launch_.Args = .{};
+            a32.add(x);
+            a32.add(w.codes);
+            a32.add(w.scales);
+            a32.add(w.scale);
+            a32.add(y);
+            a32.add(if (p.reduce) part else @as(u64, 0));
+            a32.add(@as(i32, @intCast(m)));
+            a32.add(@as(i32, @intCast(w.n)));
+            a32.add(@as(i32, @intCast(w.k)));
+            a32.add(@as(i32, @intCast(p.sk)));
+            a32.add(@as(i32, @intCast(w.npad)));
+            a32.add(@as(i32, @intCast(if (m == 1) w.k else ldx)));
+            a32.add(@as(i32, @intCast(bnd32)));
+            return launch_.launch(h32[@backingInt(out)][@intFromBool(p.cluster)], .{
+                .grid = .{ .x = @intCast(rt32 * ((w.n + 31) / 32)), .y = 1, .z = p.sk },
+                .block = .{ .x = threads, .y = 1, .z = 1 },
+                .shared = half32Shared(),
+                .cluster = if (p.cluster) .{ .x = 1, .y = 1, .z = p.sk } else null,
+                .pdl = l.pdl,
+            }, s, &a32);
+        };
         const hn = if (l.half_n != null) @import("qmmf_half.zig").index(w.mode) else null;
         const half = (hm != null or hn != null) and p.bm == 16 and !p.fused and !fs and rows_t * ((w.n + bn - 1) / bn) * p.sk < l.half_below;
         const f = if (k32) l.prompt_k32.?[@backingInt(out)] else if (prompt) l.prompt.?[@backingInt(out)][@intFromBool(p.fused)] else if (half) (if (hm) |i| l.half[i] else l.half_n.?[hn.?])[@backingInt(out)][@intFromBool(p.cluster)] else if (fs) (if (p.bm == 64) set[6] else l.fuse_s[hm.?][@backingInt(out)][@intFromBool(p.bm == 32)]) else if (p.fused) set[6] else set[ti * 2 + @intFromBool(p.cluster)];

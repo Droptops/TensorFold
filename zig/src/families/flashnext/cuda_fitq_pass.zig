@@ -160,6 +160,34 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     const inj_ptr = if (hc_w.has_inj == 1) s.inj else s.act;
     const glue = pass.tri.own;
     if (hc_w.down.k != wide or !feedOn() or glue == null) {
+        if (glue) |g| {
+            const f = hc_w.down.fitq orelse return error.UnexpectedTensor;
+            const cols = hc_w.up.k + hc_w.has_inj * streams;
+            const fitq_direct = cols <= 1024 and if (f.tail) |tw| (f.tail_col <= cols and f.tail_col + tw.n == cols) else (hc_w.n_down == cols);
+            if (fitq_direct) {
+                const dt = try kit.table(f.first(), kit.ybf);
+                const ut = try kit.table(up.first(), s.hc_up);
+                const side = if (tailSideOn()) (kit.side orelse s.side) else null;
+                var tn: usize = 0;
+                var tcol: usize = cols;
+                if (f.tail) |tw| {
+                    const ts = if (side) |x| x.stream else pass.stream;
+                    if (side) |x| {
+                        try x.fork.record(pass.stream);
+                        try x.stream.wait(x.fork);
+                    }
+                    try pass.k.nativeMatmul(ts, s.norm, hc_w.down.k, n, tw, kit.tail, s.native_part, .f32);
+                    tn = tw.n;
+                    tcol = f.tail_col;
+                    if (side) |x| try x.join.record(x.stream);
+                }
+                try kit.run(pass.stream, dt, s.norm, n);
+                if (f.tail != null) if (side) |x| try pass.stream.wait(x.join);
+                try g.hcReduceActFitq(pass.stream, kit.ybf, hc_w.n_down, tcol, kit.tail, 1, tn, s.act, s.xs_act, inj_ptr, n, streams, hc_w.up.k, hc_w.has_inj, null);
+                try kit.run(pass.stream, ut, s.act, n);
+                return pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, hc_w.down.k / streams, streams);
+            }
+        }
         try down(pass.k, pass.stream, hc_w, s.norm, s.hc_part, s.native_part, n);
         try pass.tri.hcReduceAct(s.hc_part, s.act, s.xs_act, inj_ptr, 1, n, streams, hc_w.up.k, hc_w.n_down, hc_w.has_inj);
         try kit.run(pass.stream, try kit.table(up.first(), s.hc_up), s.act, n);

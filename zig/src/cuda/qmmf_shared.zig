@@ -15,6 +15,21 @@ pub fn matmulF32Strided(l: q.Lane, s: Stream, x: u64, ldx: usize, m: usize, w: q
     if (!eligible(l, m, w, ldx, ldy)) return error.StridedLaneNotSupported;
     const bm: usize = q.bucket(m);
     const rows = (m + bm - 1) / bm;
+    if (l.shared_down32_half) |sh32h| if (bm >= 32 and m <= 64 and ((m + 31) / 32) * ((w.n + 63) / 64) < l.half_below) {
+        const rows32 = (m + 31) / 32;
+        const band32 = @max(1, @min(rows32, (12 << 20) / (32 * w.k * 2)));
+        var a32: launch.Args = .{};
+        a32.add(x);
+        a32.add(w.codes);
+        a32.add(w.scale);
+        a32.add(y);
+        for ([_]usize{ m, w.n, w.k, w.npad, if (m == 1) w.k else ldx, band32, ldy }) |v| a32.add(@as(i32, @intCast(v)));
+        return launch.launch(sh32h, .{
+            .grid = .{ .x = @intCast(rows32 * ((w.n + 31) / 32)) },
+            .block = .{ .x = 128 },
+            .shared = q.half32Shared(),
+        }, s, &a32);
+    };
     const half = bm == 16 and rows * ((w.n + 63) / 64) < l.half_below;
     const index: usize = if (half) 0 else if (bm == 16) 1 else if (bm == 32) 2 else 3;
     const cols: usize = if (half) 32 else 64;

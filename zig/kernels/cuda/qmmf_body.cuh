@@ -8,7 +8,7 @@
 #ifdef TF_QMMF_STRIDED
     static_assert(BN == 64 || BN == 32, "a block reads one 64-column tile of words and scales, or its half");
 #else
-    static_assert(BN == 64 || BN == 32 || (MODE == BF16 && BN == 128), "packed column tiles");
+    static_assert(BN == 64 || BN == 32 || (MODE == BF16 && (BN == 8 || BN == 128)), "packed column tiles");
 #endif
     extern __shared__ __align__(128) unsigned char buf[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -91,7 +91,12 @@
             }
         } else
 #endif
-        if constexpr (BN == 32) {
+        if constexpr (BN == 8) {
+            // one n8 sub-tile (1,024 B) of a packed 64-column BF16 tile, contiguous in packBf16 word order
+            const int sub = (n0 % 64) / 8;
+            for (int c = tid; c < T::W / 16; c += T::THREADS)
+                cp16(pw + c * 16, w + (static_cast<size_t>(n0 / 64) * KG + g) * TILE_BYTES + sub * (TILE_BYTES / 8) + c * 16);
+        } else if constexpr (BN == 32) {
             // half a packed 64-column tile: its n8 tiles 0-3 or 4-7, contiguous in every format's word order
             const int half = (n0 % 64) / 32;
             for (int c = tid; c < T::W / 16; c += T::THREADS)
@@ -162,7 +167,8 @@
                          " @!done bra WAIT; }" :: "r"(bar), "r"(phase) : "memory");
         }
 #endif
-        __syncthreads();
+        if constexpr (T::THREADS == 32) __syncwarp();
+        else __syncthreads();
         const int next = it + STAGES - 1;
         if (next < per) load(next % STAGES, g0 + next);
         commit();
@@ -263,7 +269,8 @@
         }
     }
     wait<0>();
-    __syncthreads();
+    if constexpr (T::THREADS == 32) __syncwarp();
+    else __syncthreads();
     if constexpr (FUSE) {
         if (SK > 1) {
 #pragma unroll
