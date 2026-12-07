@@ -2,6 +2,7 @@
 #include "common/glue_math.cuh"
 namespace fn_lanes {
 constexpr int MAXL = 16;
+constexpr int MAXL_P = 64;
 struct Lane {
     const __nv_bfloat16* proj;  // the lane's projection rows in the pass
     __nv_bfloat16* conv;        // its conv window
@@ -15,6 +16,10 @@ struct Lane {
 };
 struct Lanes {
     Lane l[MAXL];
+    int n;
+};
+struct LanesP {
+    Lane l[MAXL_P];
     int n;
 };
 struct PleLane {
@@ -33,8 +38,8 @@ template <int NK, int NV> constexpr bool whole = NK == fn_gdn::NK && NV == fn_gd
 }  // namespace fn_lanes
 
 // Each lane's rows and conv window into its keep (the lone pass's two copies), 16 bytes a thread.
-template <int NK, int NV>
-static __device__ __forceinline__ void gdn_lanes_keep(const fn_lanes::Lanes& t) {
+template <int NK, int NV, typename Table>
+static __device__ __forceinline__ void gdn_lanes_keep(const Table& t) {
     using namespace fn_gdn;
     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
     if (static_cast<int>(blockIdx.y) >= t.n) return;
@@ -48,11 +53,11 @@ static __device__ __forceinline__ void gdn_lanes_keep(const fn_lanes::Lanes& t) 
 }
 
 // fn_gdn_front (or, with a log, fn_gdn_front_log) of every lane: grid (the widest lane's rows, NK + NV, lanes).
-template <int NK, int NV>
+template <int NK, int NV, typename Table>
 static __device__ __forceinline__ void gdn_lanes_front(
         const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
         float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,
-        const fn_lanes::Lanes& t) {
+        const Table& t) {
     using namespace fn_gdn;
     if (static_cast<int>(blockIdx.z) >= t.n) return;
     const fn_lanes::Lane& l = t.l[blockIdx.z];
@@ -70,10 +75,10 @@ static __device__ __forceinline__ void gdn_lanes_front(
 }
 
 // Every lane's chain (with a log fn_gdn_rows_late, else fn_gdn_rows_to or in place): grid (NV, DV / 16, lanes).
-template <int NK, int NV, bool AllowLog = true>
+template <int NK, int NV, bool AllowLog = true, typename Table = fn_lanes::Lanes>
 static __device__ __forceinline__ void gdn_lanes_chain(
         const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v, const float* __restrict__ gb,
-        float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes& t) {
+        float* __restrict__ ys, int log_rows, int store_above, const Table& t) {
     using namespace fn_gdn;
     if (static_cast<int>(blockIdx.z) >= t.n) return;
     const fn_lanes::Lane& l = t.l[blockIdx.z];
@@ -91,8 +96,8 @@ static __device__ __forceinline__ void gdn_lanes_chain(
 }
 
 // Every lane's conv window moved on past its rows: grid (C / 256 rounded up, lanes).
-template <int NK, int NV>
-static __device__ __forceinline__ void gdn_lanes_shift(const fn_lanes::Lanes& t) {
+template <int NK, int NV, typename Table>
+static __device__ __forceinline__ void gdn_lanes_shift(const Table& t) {
     using namespace fn_gdn;
     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
     if (static_cast<int>(blockIdx.y) >= t.n) return;
@@ -103,7 +108,7 @@ static __device__ __forceinline__ void gdn_lanes_shift(const fn_lanes::Lanes& t)
 // Batched rollback of all linear layers' conv windows + PLE n-gram tail across all lanes in one launch (16B
 template <int NK, int NV>
 static __device__ __forceinline__ void gdn_lanes_roll(
-        const fn_lanes::Lanes* __restrict__ gdn_tabs, int n_linear,
+        const fn_lanes::LanesP* __restrict__ gdn_tabs, int n_linear,
         const fn_lanes::PleLanes* __restrict__ ple_tab, int ple_taps, int ple_wide) {
     using namespace fn_gdn;
     constexpr int C = G<NK, NV>::C, PW = G<NK, NV>::PW;
@@ -113,7 +118,7 @@ static __device__ __forceinline__ void gdn_lanes_roll(
     const int job = static_cast<int>(blockIdx.y);
     const int w = static_cast<int>(blockIdx.x) * blockDim.x + static_cast<int>(threadIdx.x);
     if (job < n_linear) {
-        const fn_lanes::Lanes& t = gdn_tabs[job];
+        const fn_lanes::LanesP& t = gdn_tabs[job];
         if (lane >= t.n || w >= C_W) return;
         const fn_lanes::Lane& l = t.l[lane];
         uint4* __restrict__ dst = reinterpret_cast<uint4*>(l.keep_hist);
@@ -147,7 +152,7 @@ static __device__ __forceinline__ void gdn_lanes_roll(
 
 #define FN_GDN_LANES(SUFFIX, NK_, NV_)                                                                                      \
     extern "C" __global__ void fn_gdn_lanes_keep##SUFFIX(const fn_lanes::Lanes t) { gdn_lanes_keep<NK_, NV_>(t); }          \
-    extern "C" __global__ void fn_gdn_lanes_keep_p##SUFFIX(const fn_lanes::Lanes* t) { gdn_lanes_keep<NK_, NV_>(*t); }      \
+    extern "C" __global__ void fn_gdn_lanes_keep_p##SUFFIX(const fn_lanes::LanesP* t) { gdn_lanes_keep<NK_, NV_>(*t); }     \
     extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front##SUFFIX(                                           \
             const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,       \
             float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,   \
@@ -157,7 +162,7 @@ static __device__ __forceinline__ void gdn_lanes_roll(
     extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_front_p##SUFFIX(                                         \
             const __nv_bfloat16* __restrict__ cw, const float* __restrict__ a_log, const float* __restrict__ dt_bias,       \
             float* __restrict__ qn, float* __restrict__ kn, float* __restrict__ v, float* __restrict__ gb, int log_rows,   \
-            const fn_lanes::Lanes* t) {                                                                                     \
+            const fn_lanes::LanesP* t) {                                                                                    \
         gdn_lanes_front<NK_, NV_>(cw, a_log, dt_bias, qn, kn, v, gb, log_rows, *t);                                         \
     }                                                                                                                       \
     extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain##SUFFIX(                                           \
@@ -167,14 +172,14 @@ static __device__ __forceinline__ void gdn_lanes_roll(
     }                                                                                                                       \
     extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_chain_p##SUFFIX(                                         \
             const float* __restrict__ qn, const float* __restrict__ kn, const float* __restrict__ v,                        \
-            const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::Lanes* t) {\
+            const float* __restrict__ gb, float* __restrict__ ys, int log_rows, int store_above, const fn_lanes::LanesP* t) {\
         /* Qwen4 TP1's staged verify descriptors cannot carry a pending-row log. */                                        \
-        gdn_lanes_chain<NK_, NV_, NV_ != 32>(qn, kn, v, gb, ys, log_rows, store_above, *t);                                  \
+        gdn_lanes_chain<NK_, NV_, NV_ != 32>(qn, kn, v, gb, ys, log_rows, store_above, *t);                                 \
     }                                                                                                                       \
     extern "C" __global__ void fn_gdn_lanes_shift##SUFFIX(const fn_lanes::Lanes t) { gdn_lanes_shift<NK_, NV_>(t); }        \
-    extern "C" __global__ void fn_gdn_lanes_shift_p##SUFFIX(const fn_lanes::Lanes* t) { gdn_lanes_shift<NK_, NV_>(*t); }    \
+    extern "C" __global__ void fn_gdn_lanes_shift_p##SUFFIX(const fn_lanes::LanesP* t) { gdn_lanes_shift<NK_, NV_>(*t); }   \
     extern "C" __global__ void __launch_bounds__(256) fn_gdn_lanes_roll_p##SUFFIX(                                          \
-            const fn_lanes::Lanes* __restrict__ gdn_tabs, int n_linear,                                                     \
+            const fn_lanes::LanesP* __restrict__ gdn_tabs, int n_linear,                                                    \
             const fn_lanes::PleLanes* __restrict__ ple_tab, int ple_taps, int ple_wide) {                                   \
         gdn_lanes_roll<NK_, NV_>(gdn_tabs, n_linear, ple_tab, ple_taps, ple_wide);                                          \
     }

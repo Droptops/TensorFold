@@ -53,8 +53,8 @@ pub const fused_rows: usize = 1024;
 pub const attn_lanes: usize = 32;
 pub const lanes_ptrs: usize = (wt.layers_n / 4) * attn_lanes * 4 * 8;
 pub const lanes_bytes: usize = lanes_ptrs + (4 * attn_lanes + att_rows) * 4;
-/// Staged device table for shared-graph DeltaNet + PLE lanes: linear_n * sizeof(GdnLanes=1160) + sizeof(PleLanes=528).
-pub const gdn_lanes_bytes: usize = linear_n * 1160 + 528;
+/// Staged device table for shared-graph DeltaNet + PLE lanes: linear_n * sizeof(GdnLanesP=4616) + sizeof(PleLanes=528).
+pub const gdn_lanes_bytes: usize = linear_n * 4616 + 528;
 /// Rows a pass holds at most unless asked for more.
 pub const default_chunk: usize = 1536;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).

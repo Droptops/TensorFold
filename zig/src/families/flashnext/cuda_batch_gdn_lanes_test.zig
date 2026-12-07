@@ -161,3 +161,71 @@ test "lanes' DeltaNet steps: one launch a step when the round fits, nothing laun
     const off = pass(&d, round(&d, &conv, &state, ls[0..2], 9, null), 0x400000);
     try expectOnce(&off, &lw, .none, 0); // switched off
 }
+
+test "wide staged GDN lanes: c=17..64 uses device-staged *_p kernels while c<=16 and c>64 stay off wide path" {
+    var d: cuda.Driver = undefined;
+    d.api.cuLaunchKernel = Mock.launch;
+    var lw: Layer = undefined;
+    @memset(std.mem.asBytes(&lw), 0);
+    lw.heads = .qwen4_moe;
+    lw.linear = true;
+    var m: parts.Model = undefined;
+    m.layers = (&lw)[0..1];
+    m.tp2 = null;
+    m.collective = null;
+    var s: parts.Scratch = undefined;
+    s.proj = 0x400000;
+    s.gdn_lanes_tab = 0x500000;
+    s.host = @as(cuda.HostBuffer, undefined);
+    s.staging = @as(@TypeOf(s.staging.?), undefined);
+    var conv: [lanes.gdn_lanes_max_p + 1]cuda.DeviceBuffer = undefined;
+    var state: [lanes.gdn_lanes_max_p + 1]cuda.DeviceBuffer = undefined;
+    var ls: [lanes.gdn_lanes_max_p + 1]parts.Lane = undefined;
+    _ = env.unsetenv("TF_FLASHNEXT_GDN_LANES");
+    _ = env.unsetenv("TF_FLASHNEXT_GDN_NORM_SHIFT");
+
+    try t.expect(!lanes.canStageWide(round(&d, &conv, &state, ls[0..lanes.gdn_lanes_max], 1, null), &s, m, false));
+    try t.expect(lanes.canStageWide(round(&d, &conv, &state, ls[0 .. lanes.gdn_lanes_max + 1], 1, null), &s, m, false));
+    try t.expect(lanes.canStageWide(round(&d, &conv, &state, ls[0..lanes.gdn_lanes_max_p], 1, null), &s, m, false));
+    try t.expect(!lanes.canStageWide(round(&d, &conv, &state, ls[0 .. lanes.gdn_lanes_max_p + 1], 1, null), &s, m, false));
+    try t.expect(!lanes.canStageWide(round(&d, &conv, &state, ls[0..32], 1, null), &s, m, true));
+
+    const WideScratch = struct { proj: u64 = 0x400000, gdn_lanes_tab: u64 = 0x500000, gq: u64 = 0x10000, gk: u64 = 0x20000, gv: u64 = 0x30000, ggb: u64 = 0x40000, ys: u64 = 0x50000, gout: u64 = 0x60000, gxs: u64 = 0x70000 };
+    const WideKernels = struct {
+        lanes_keep: cuda.Function,
+        lanes_front: cuda.Function,
+        lanes_chain: cuda.Function,
+        lanes_shift: cuda.Function,
+        lanes_norm: cuda.Function,
+        lanes_keep_p: cuda.Function,
+        lanes_front_p: cuda.Function,
+        lanes_chain_p: cuda.Function,
+        lanes_shift_p: cuda.Function,
+        lanes_norm_p: cuda.Function,
+        pub fn gdnSet(k: *const @This(), _: Heads) error{RowShape}!*const @This() {
+            return k;
+        }
+    };
+    const WidePass = struct {
+        lanes: []const parts.Lane,
+        s: WideScratch = .{},
+        k: WideKernels,
+        stream: cuda.Stream,
+        lanes_gdn_wide: bool = true,
+        m: struct { collective: ?*const Collective = null } = .{},
+    };
+    const f: cuda.Function = .{ .d = &d, .handle = @ptrFromInt(1) };
+    const wk: WideKernels = .{ .lanes_keep = f, .lanes_front = f, .lanes_chain = f, .lanes_shift = f, .lanes_norm = f, .lanes_keep_p = f, .lanes_front_p = f, .lanes_chain_p = f, .lanes_shift_p = f, .lanes_norm_p = f };
+    for ([_]usize{ 17, 32, 64 }) |n| {
+        const wp: WidePass = .{ .lanes = round(&d, &conv, &state, ls[0..n], 1, null), .k = wk, .stream = .{ .d = &d, .handle = null } };
+        Mock.calls = 0;
+        try t.expectEqual(lanes.Ran.normed, try lanes.once(&wp, &lw, 0, 0));
+        try t.expectEqual(@as(usize, 3), Mock.calls);
+    }
+    _ = env.setenv("TF_FLASHNEXT_GDN_NORM_SHIFT", "0", 1);
+    defer _ = env.unsetenv("TF_FLASHNEXT_GDN_NORM_SHIFT");
+    const wp_shift: WidePass = .{ .lanes = round(&d, &conv, &state, ls[0..64], 1, null), .k = wk, .stream = .{ .d = &d, .handle = null } };
+    Mock.calls = 0;
+    try t.expectEqual(lanes.Ran.steps, try lanes.once(&wp_shift, &lw, 0, 0));
+    try t.expectEqual(@as(usize, 3), Mock.calls);
+}

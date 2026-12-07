@@ -118,6 +118,8 @@ pub fn Pass(comptime Tri: type) type {
         lanes_attn: bool = false,
         /// This round's DeltaNet + PLE lane descriptors are staged in s.gdn_lanes_tab (reusable verify CUDA graphs).
         lanes_gdn_staged: bool = false,
+        /// This round's >16-lane DeltaNet descriptors are staged in s.gdn_lanes_tab (c=17..64 batched *_p kernels).
+        lanes_gdn_wide: bool = false,
         /// A TP1 DFlash2 verify whose outputs fit its bucket's padded rows.
         stage_tp1_verify: bool = false,
         /// Whether any lane in a staged round carries rollback keeps (decides if fn_gdn_lanes_keep_p launches).
@@ -257,6 +259,7 @@ pub fn Pass(comptime Tri: type) type {
             self.lanes_attn = batch_lanes.useAttn(self, ids.len);
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
             try @import("cuda_batch_gdn_lanes.zig").stageGdn(self);
+            if (!self.lanes_gdn_staged) try @import("cuda_batch_gdn_lanes.zig").stageGdnWide(self);
             if (!self.prepared) try s.uploaded();
         }
 
@@ -294,6 +297,8 @@ pub fn Pass(comptime Tri: type) type {
             // the lanes' attention table: their caches, positions and rows (the launches' grids are in the key)
             self.lanes_attn = batch_lanes.useAttn(self, n);
             if (self.lanes_attn) try batch_lanes.stageAttn(self);
+            self.lanes_gdn_staged = false;
+            try @import("cuda_batch_gdn_lanes.zig").stageGdnWide(self);
             try self.stageNgram(ids);
             try s.uploaded();
         }

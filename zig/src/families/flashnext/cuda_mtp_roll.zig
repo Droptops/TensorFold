@@ -92,7 +92,7 @@ const StagedReplay = struct {
         for (r.e.layers[0..r.e.n_layers]) |*lw| {
             if (!lw.linear) continue;
             defer li += 1;
-            const tab_ptr: u64 = r.s.gdn_lanes_tab + li * @sizeOf(gdn_lanes.GdnLanes);
+            const tab_ptr: u64 = r.s.gdn_lanes_tab + li * @sizeOf(gdn_lanes.GdnLanesP);
             var f: cuda.Args = .{};
             f.add(lw.cw.ptr);
             f.add(lw.a_log.ptr);
@@ -162,12 +162,12 @@ fn replayManyStaged(e: *prompt.Engine, s: *parts.Scratch, seqs: []const *prompt.
     try s.ready();
     const buf = s.hostGdnLanes();
     @memset(buf, 0);
-    const tabs: []gdn_lanes.GdnLanes = @alignCast(std.mem.bytesAsSlice(gdn_lanes.GdnLanes, buf[0..gdn_lanes.ple_off]));
+    const tabs: []gdn_lanes.GdnLanesP = @alignCast(std.mem.bytesAsSlice(gdn_lanes.GdnLanesP, buf[0..gdn_lanes.ple_off]));
     var li: usize = 0;
     for (e.layers[0..e.n_layers], 0..) |*lw, layer| {
         if (!lw.linear) continue;
         defer li += 1;
-        var t: gdn_lanes.GdnLanes = .{ .n = @intCast(n) };
+        var t: gdn_lanes.GdnLanesP = .{ .n = @intCast(n) };
         var row0: usize = 0;
         for (seqs, ds, keeps, t.l[0..n]) |q, d, c, *x| {
             const lk = d.keep.layers[layer];

@@ -311,10 +311,10 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_norm_shift(
 }
 
 // fn_gdn_norm over a shared pass's rows, then every lane's conv-window step and keep (fn_gdn_lanes_keep's copies and
-template <int NK_, int NV_>
+template <int NK_, int NV_, typename Table>
 __device__ __forceinline__ void gdn_lanes_norm_body(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
-        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes& t) {
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const Table& t) {
     constexpr int C_ = fn_gdn::G<NK_, NV_>::C, PW_ = fn_gdn::G<NK_, NV_>::PW, WORDS_ = PW_ * 2 / 16;
     static_assert(PW_ * 2 % 16 == 0, "a projection row is whole 16-byte words");
     const int total_r = t.n > 0 ? (t.l[t.n - 1].row0 + t.l[t.n - 1].rows) : 0;
@@ -329,7 +329,17 @@ __device__ __forceinline__ void gdn_lanes_norm_body(
     for (int w = i; w < total_r * WORDS_; w += nthr) {
         const int r = w / WORDS_;
         int k = 0;
-        while (k + 1 < t.n && t.l[k + 1].row0 <= r) ++k;
+        if constexpr (sizeof(Table) > sizeof(fn_lanes::Lanes)) {
+            int lo = 0, hi = t.n - 1;
+            while (lo < hi) {
+                const int mid = (lo + hi + 1) >> 1;
+                if (t.l[mid].row0 <= r) lo = mid;
+                else hi = mid - 1;
+            }
+            k = lo;
+        } else {
+            while (k + 1 < t.n && t.l[k + 1].row0 <= r) ++k;
+        }
         const fn_lanes::Lane& l = t.l[k];
         const int lw = w - l.row0 * WORDS_;
         if (l.keep_proj) reinterpret_cast<uint4*>(l.keep_proj)[lw] = reinterpret_cast<const uint4*>(l.proj)[lw];
@@ -350,13 +360,13 @@ extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_h8(
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
-        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes* t) {
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::LanesP* t) {
     gdn_lanes_norm_body<16, FN_GDN_VALUE_HEADS>(ys_in, P, norm_w, eps, out, xs, *t);
 }
 
 extern "C" __global__ void __launch_bounds__(128) fn_gdn_lanes_norm_p_h8(
         const float* __restrict__ ys_in, const __nv_bfloat16* __restrict__ P, const __nv_bfloat16* __restrict__ norm_w,
-        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::Lanes* t) {
+        float eps, __nv_bfloat16* __restrict__ out, float* __restrict__ xs, const fn_lanes::LanesP* t) {
     gdn_lanes_norm_body<8, 24>(ys_in, P, norm_w, eps, out, xs, *t);
 }
 

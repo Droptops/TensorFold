@@ -64,6 +64,7 @@ pub fn round(e: anytype, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: 
         try g.begin(e.gpa, .round);
         try e.keyPass(s, scores, out);
         try g.word(@intFromBool(p.attnLanes(ids.len)));
+        try g.word(@intFromBool(@import("cuda_batch_gdn_lanes.zig").canStageWide(rows, s, p.m, false)));
         try g.word(p.hooks.head_pick);
         const reuse = window_graph.reuseSetting();
         for (seqs, rows) |q, l| try round_graph.lane(g, if (reuse) 1 else q.gen, l);

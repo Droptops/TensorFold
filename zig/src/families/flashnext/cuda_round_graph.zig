@@ -114,6 +114,9 @@ pub fn Chunk(comptime P: type) type {
             defer x.p.staged = false;
             // a capture runs before `prepare`: the launches take the attention form the key names (attnLanes)
             x.p.lanes_attn = x.p.attnLanes(x.ids.len);
+            if (comptime @hasField(P, "lanes_gdn_wide")) {
+                x.p.lanes_gdn_wide = @import("cuda_batch_gdn_lanes.zig").canStageWide(x.p.lanes, x.p.s, x.p.m, x.p.prompt_lanes);
+            }
             try x.p.chunk(x.ids, x.pos0, null);
         }
     };
