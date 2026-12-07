@@ -137,9 +137,20 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         const ring_b: u64 = if (o.drafter != null) @import("dflash.zig").ring_bytes else 0;
         const one_seq: u64 = try prompt.seqBytesPaged(window, pt, e.heads) + ring_b + visionBytes(o);
         const fit_seq: u64 = if (o.one_stream) one_seq else blk: {
+            const fit_plan: auto_window.Plan = .{
+                .heads = e.heads,
+                .page_test = pt,
+                .head = if (own.head) |h| h.ids.len else null,
+                .dflash = o.drafter != null,
+                .tp2_head = false,
+                .chunk = e.busy_chunk,
+                .image_fixed = if (o.vision) |v| @as(usize, v.image_tokens) * @import("cuda_prompt_wt.zig").dims * 2 else 0,
+                .image_per_row = if (o.vision != null) 16 else 0,
+            };
             const streams_n: u64 = @max(1, @as(u64, o.requested_lanes));
-            const per_s: u64 = try prompt.seqBytesPaged(@min(window, 4096), pt, e.heads) + ring_b;
-            break :blk @max(one_seq, streams_n * per_s + visionBytes(o));
+            const draft_one: u64 = if (own.head) |h| (if (o.drafter != null) mtp.Draft.windowBytes(h.ids.len, e.heads) else 0) else 0;
+            const multi_seq: u64 = streams_n * @as(u64, fit_plan.bytes(o.context)) -| draft_one + (256 << 20);
+            break :blk @max(one_seq, multi_seq);
         };
         const after: fit.After = .{
             .seq = fit_seq,
