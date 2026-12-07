@@ -22,7 +22,8 @@ pub fn fuses(pass: anytype, hc_w: wt.HcW, n: usize, keep: parts.HcKeep) bool {
     const feed = @import("cuda_glue_feed.zig");
     const fitq_rows = n >= feed.rows_from and feed.rowsOn();
     const down = (hc_w.down.native != null and n >= 64 and !promptFused(pass, hc_w, n)) or (hc_w.down.fitq != null and fitq_rows);
-    return down and std.meta.eql(keep, parts.HcKeep{}) and hc_w.down.k == wide and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
+    const ok_k = hc_w.down.k == wide or (hc_w.down.fitq != null and hc_w.down.k == feed.feed_down_w8192.d);
+    return down and std.meta.eql(keep, parts.HcKeep{}) and ok_k and streams == 4 and pass.tri.writebackOwned() and pass.k.forms.hc_fuse;
 }
 
 /// Whether a prompt pass's rows take tiles.readoutFused: the setting, tiles.fused_rows or more, its BF16 shapes.
@@ -33,16 +34,17 @@ pub fn promptFused(pass: anytype, hc_w: wt.HcW, n: usize) bool {
 /// The pending writeback with hc_w's normalize in one launch: the normed rows readoutNative reads, plus downFeed's.
 pub fn writebackNorm(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize) !void {
     const s = pass.s;
+    const d = hc_w.down.k / streams;
     const dummy = s.dummy;
     const inj = s.inj + r0 * streams * 2;
-    const rs = pass.rows * dims;
+    const rs = pass.rows * d;
     if (pass.pending == null) return wbn(pass, hc_w, r0, n, dummy, dummy, dummy, dummy, rs, 0, 1);
     pass.pending = null;
     if (pass.pending_f32) {
         pass.pending_f32 = false;
-        return wbn(pass, hc_w, r0, n, s.moe_f32 + r0 * dims * 4, inj, dummy, dummy, rs, 4, 1);
+        return wbn(pass, hc_w, r0, n, s.moe_f32 + r0 * d * 4, inj, dummy, dummy, rs, 4, 1);
     }
-    try wbn(pass, hc_w, r0, n, dummy, inj, s.y + r0 * s.slots * dims * 4, s.wts + r0 * s.slots * 4, rs, 2, 1);
+    try wbn(pass, hc_w, r0, n, dummy, inj, s.y + r0 * s.slots * d * 4, s.wts + r0 * s.slots * 4, rs, 2, 1);
 }
 
 /// The writeback of a layer's mixer branch (`world` fp32 K slices `stride` apart) with the MLP read-out's normalize.
@@ -60,12 +62,14 @@ pub fn writebackNormBf16(pass: anytype, hc_w: wt.HcW, n: usize, branch: u64) !vo
 /// hcWritebackNorm over rows [r0, r0 + n) in `mode`, carrying the FITQ down's producer when downFeed gives it.
 fn wbn(pass: anytype, hc_w: wt.HcW, r0: usize, n: usize, branch: u64, inj: u64, y: u64, wts: u64, rs: usize, mode: usize, world: usize) !void {
     const s = pass.s;
-    const h = s.h + r0 * wide * 2;
-    const pss = s.pss + r0 * pss_n * 4;
-    const norm = s.norm + r0 * wide * 2;
+    const w_k = hc_w.down.k;
+    const d = w_k / streams;
+    const h = s.h + r0 * w_k * 2;
+    const pss = s.pss + r0 * (w_k / 256) * 4;
+    const norm = s.norm + r0 * w_k * 2;
     const feed = if (r0 == 0) @import("cuda_fitq_pass.zig").downFeed(pass, hc_w) else null;
-    if (feed) |f| return pass.tri.own.?.hcWritebackNormFeed(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, dims, streams, mode, s.slots - 1, s.slots, world, f);
-    try pass.tri.hcWritebackNorm(h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, dims, streams, mode, s.slots - 1, s.slots, world);
+    if (feed) |f| return pass.tri.own.?.hcWritebackNormFeed(pass.stream, h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, d, streams, mode, s.slots - 1, s.slots, world, f);
+    try pass.tri.hcWritebackNorm(h, h, pss, branch, inj, y, wts, hc_w.scale.ptr, norm, eps, rs, n, d, streams, mode, s.slots - 1, s.slots, world);
 }
 
 /// On by default: native down K slices go to fn_hc_reduce_act in reduce_kernel's order; TF_FLASHNEXT_HC_SLICES=0 not.

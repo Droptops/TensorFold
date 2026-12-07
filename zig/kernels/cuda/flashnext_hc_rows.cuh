@@ -6,6 +6,7 @@ constexpr int HCR_BS = FEED_DOWN_BS, HCR_ITEMS = HCR_WIDE / 8 / HCR_NT;  // 8-va
 static_assert(HCR_WIDE == FEED_WIDE && HCR_BS == 2048 && HCR_WIDE % (8 * HCR_NT) == 0, "Flash Next's read-out row");
 // dynamic shared bytes with FEED: the signed rows' fp32 values for the exchange
 constexpr int HCR_SHARED = HCR_WIDE * 4;
+constexpr int HCR_D2048 = 2048, HCR_NT2048 = HCR_D2048 / 8, HCR_BS4096 = 4096;
 
 __device__ __forceinline__ void hcr_load8(const __nv_bfloat16* p, float (&x)[8]) {
     const uint4 u = *reinterpret_cast<const uint4*>(p);
@@ -38,17 +39,19 @@ __device__ __forceinline__ float hcr_subwarp_sum(const float (&q)[8]) {
     return __fadd_rn(__fadd_rn(c0, c2), __fadd_rn(c1, c3));  // offsets 4, 2, 1
 }
 
-template <int MODE, bool FEED>
+template <int MODE, bool FEED, int D = HCR_D, int BS = HCR_BS>
 __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* __restrict__ PSS,
                                             const float* __restrict__ BR, const __nv_bfloat16* __restrict__ INJ,
                                             const float* __restrict__ Y, const float* __restrict__ WTS,
                                             const float* __restrict__ SCALE, __nv_bfloat16* __restrict__ NORM, long long RS,
                                             float eps, int TOPK, int SLOTS, int WORLD, const HcFeed& f) {
     using namespace tf_fitq;
-    constexpr int D = HCR_D, S = HCR_S, NC = HCR_NC;
+    constexpr int S = HCR_S, NC = D / 256, NT = D / 8, WIDE = D * S;
+    constexpr int SLICES = BS / 256, ITEMS = WIDE / SLICES / NT;
+    static_assert(D % 256 == 0 && BS % 256 == 0 && WIDE % (SLICES * NT) == 0, "hc_wbn_rows geometry");
     __shared__ float pss_s[NC][S];
-    __shared__ float r_mx[HCR_NT / 32];
-    __shared__ int r_sum[HCR_NT / 32];
+    __shared__ float r_mx[NT / 32];
+    __shared__ int r_sum[NT / 32];
     extern __shared__ float4 hcr_sm4[];
     float* xs = reinterpret_cast<float*>(hcr_sm4);
     const int r = blockIdx.x, t = threadIdx.x, lane = t & 31, warp = t >> 5, d0 = 8 * t;
@@ -145,39 +148,39 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
         for (int j = 0; j < 8; j += 4) *reinterpret_cast<float4*>(xs + p0 + j) = make_float4(x[j], x[j + 1], x[j + 2], x[j + 3]);
     }
     __syncthreads();
-    // stages 256, 512, 1024: item (block b, offset i) holds values 2048 b + 256 k + i, k < 8
-    float v[HCR_ITEMS][8];
+    // stages 256 .. BS/2: item (block b, offset i) holds values BS*b + 256*k + i, k < SLICES
+    float v[ITEMS][SLICES];
     float m = 0.f;
 #pragma unroll
-    for (int it = 0; it < HCR_ITEMS; ++it) {
-        const int item = t + it * HCR_NT, base = (item >> 8) * HCR_BS + (item & 255);
+    for (int it = 0; it < ITEMS; ++it) {
+        const int item = t + it * NT, base = (item >> 8) * BS + (item & 255);
         float* x = v[it];
 #pragma unroll
-        for (int k = 0; k < 8; ++k) x[k] = xs[base + 256 * k];
+        for (int k = 0; k < SLICES; ++k) x[k] = xs[base + 256 * k];
 #pragma unroll
-        for (int h = 1; h < 8; h <<= 1)
+        for (int h = 1; h < SLICES; h <<= 1)
 #pragma unroll
-            for (int k = 0; k < 8; ++k)
+            for (int k = 0; k < SLICES; ++k)
                 if (!(k & h)) { const float a = x[k], b = x[k + h]; x[k] = fadd(a, b); x[k + h] = fsub(a, b); }
 #pragma unroll
-        for (int k = 0; k < 8; ++k) { const float a = fabsf(x[k]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
+        for (int k = 0; k < SLICES; ++k) { const float a = fabsf(x[k]); m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000)); }
     }
     m = warp_max(m);
     if (lane == 0) r_mx[warp] = m;
     __syncthreads();
     float amax = r_mx[0];
 #pragma unroll
-    for (int i = 1; i < HCR_NT / 32; ++i) amax = fmaxf(amax, r_mx[i]);
+    for (int i = 1; i < NT / 32; ++i) amax = fmaxf(amax, r_mx[i]);
     // a row holding a non-finite value (amax +inf) gives int8 zeros, sum 0 and amax NaN, as rot_row
     const bool bad = amax == __int_as_float(0x7F800000);
     const float sc = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
     int sum = 0;
     int8_t* row_q = f.xq + static_cast<size_t>(r) * f.ldq;
 #pragma unroll
-    for (int it = 0; it < HCR_ITEMS; ++it) {
-        const int item = t + it * HCR_NT, base = (item >> 8) * HCR_BS + (item & 255);
+    for (int it = 0; it < ITEMS; ++it) {
+        const int item = t + it * NT, base = (item >> 8) * BS + (item & 255);
 #pragma unroll
-        for (int k = 0; k < 8; ++k) {
+        for (int k = 0; k < SLICES; ++k) {
             const uint32_t q = f2u(fadd(fmul(bad ? 0.f : v[it][k], sc), 12582912.f));
             sum += int(int8_t(q & 255u));
             if (base + 256 * k < f.ldq) row_q[base + 256 * k] = int8_t(q & 255u);
@@ -188,7 +191,7 @@ __device__ __forceinline__ void hc_wbn_rows(const __nv_bfloat16* H, __nv_bfloat1
     __syncthreads();
     if (t == 0) {
         int tot = 0;
-        for (int i = 0; i < HCR_NT / 32; ++i) tot += r_sum[i];
+        for (int i = 0; i < NT / 32; ++i) tot += r_sum[i];
         f.xamax[r] = bad ? __int_as_float(0x7FFFFFFF) : amax;
         f.xsum[r] = tot;
     }
@@ -216,4 +219,27 @@ extern "C" __global__ void __launch_bounds__(HCR_NT) fn_hc_wbn_rows_bf16(const _
     const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM, float eps, HcFeed f) {
     if (f.xq) hc_wbn_rows<5, true>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
     else hc_wbn_rows<5, false>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows0_d2048(const __nv_bfloat16* H, float* PSS, const float* SCALE, __nv_bfloat16* NORM, float eps, HcFeed f) {
+    if (f.xq) hc_wbn_rows<0, true, HCR_D2048, HCR_BS4096>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
+    else hc_wbn_rows<0, false, HCR_D2048, HCR_BS4096>(H, nullptr, PSS, nullptr, nullptr, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_moe_d2048(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* INJ,
+    const float* Y, const float* WTS, const float* SCALE, __nv_bfloat16* NORM, float eps, int TOPK, int SLOTS, HcFeed f) {
+    if (f.xq) hc_wbn_rows<2, true, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+    else hc_wbn_rows<2, false, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, nullptr, INJ, Y, WTS, SCALE, NORM, 0, eps, TOPK, SLOTS, 1, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_slices_d2048(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const float* BR,
+    const __nv_bfloat16* INJ, long long RS, const float* SCALE, __nv_bfloat16* NORM, float eps, int WORLD, HcFeed f) {
+    if (f.xq) hc_wbn_rows<4, true, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, f);
+    else hc_wbn_rows<4, false, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, BR, INJ, nullptr, nullptr, SCALE, NORM, RS, eps, 0, 1, WORLD, f);
+}
+
+extern "C" __global__ void __launch_bounds__(HCR_NT2048) fn_hc_wbn_rows_bf16_d2048(const __nv_bfloat16* H, __nv_bfloat16* HOUT, float* PSS, const __nv_bfloat16* BR,
+    const __nv_bfloat16* INJ, const float* SCALE, __nv_bfloat16* NORM, float eps, HcFeed f) {
+    if (f.xq) hc_wbn_rows<5, true, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
+    else hc_wbn_rows<5, false, HCR_D2048, HCR_BS4096>(H, HOUT, PSS, reinterpret_cast<const float*>(BR), INJ, nullptr, nullptr, SCALE, NORM, 0, eps, 0, 1, 1, f);
 }

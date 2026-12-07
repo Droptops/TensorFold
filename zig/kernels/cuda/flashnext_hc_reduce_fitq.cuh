@@ -1,14 +1,14 @@
 // flashnext_hc.cu's reduce for a FITQ read-out, included after fn_hc_reduce_act.
 
-// The final file's HC up producer: rot_in 64 over the 320 act values, 8 a thread (64 threads).
+// The final file's HC up producer: rot_in 64 over the 320 act values (or rot_in 256 over 256), 8 a thread.
 constexpr int FEED_UP_E = 8, FEED_UP_BS = 64;
 
-// fn_hc_reduce_act for a FITQ read-out: down rows read where they lie (bf16 + tail slices), then the up's producer.
-extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act_fitq(const __nv_bfloat16* __restrict__ YBF, int LDY, int TCOL,
-                                                                         const float* __restrict__ TAIL, int TSK, int T,
-                                                                         __nv_bfloat16* ACT, float* __restrict__ XS,
-                                                                         __nv_bfloat16* __restrict__ INJ, int M, int S, int LOW,
-                                                                         int HAS_INJ, HcFeed f) {
+template <int UP_E, int UP_BS>
+__device__ __forceinline__ void hc_reduce_act_fitq_impl(const __nv_bfloat16* __restrict__ YBF, int LDY, int TCOL,
+                                                        const float* __restrict__ TAIL, int TSK, int T,
+                                                        __nv_bfloat16* ACT, float* __restrict__ XS,
+                                                        __nv_bfloat16* __restrict__ INJ, int M, int S, int LOW,
+                                                        int HAS_INJ, const HcFeed& f) {
     __shared__ float a_s[1024];
     const int r = blockIdx.x, i = threadIdx.x;
     if (i < LOW + (HAS_INJ ? S : 0)) {
@@ -36,8 +36,25 @@ extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act_fitq(const _
         XS[static_cast<long long>(r) * (LOW / 32) + i] = sum;
     }
     if (f.xq == nullptr) return;
-    const int nt = tf_fitq::rot_threads(LOW, FEED_UP_E);
+    const int nt = tf_fitq::rot_threads(LOW, UP_E);
     if (i >= nt) return;
-    tf_fitq::rot_row<FEED_UP_E, FEED_UP_BS>(r, i, nt, reinterpret_cast<const uint16_t*>(ACT), LOW, LOW, f.isign, nullptr, 0, f.xq, f.ldq,
-                                            f.xamax, f.xsum);
+    tf_fitq::rot_row<UP_E, UP_BS>(r, i, nt, reinterpret_cast<const uint16_t*>(ACT), LOW, LOW, f.isign, nullptr, 0, f.xq, f.ldq,
+                                  f.xamax, f.xsum);
+}
+
+// fn_hc_reduce_act for a FITQ read-out: down rows read where they lie (bf16 + tail slices), then the up's producer.
+extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act_fitq(const __nv_bfloat16* __restrict__ YBF, int LDY, int TCOL,
+                                                                         const float* __restrict__ TAIL, int TSK, int T,
+                                                                         __nv_bfloat16* ACT, float* __restrict__ XS,
+                                                                         __nv_bfloat16* __restrict__ INJ, int M, int S, int LOW,
+                                                                         int HAS_INJ, HcFeed f) {
+    hc_reduce_act_fitq_impl<FEED_UP_E, FEED_UP_BS>(YBF, LDY, TCOL, TAIL, TSK, T, ACT, XS, INJ, M, S, LOW, HAS_INJ, f);
+}
+
+extern "C" __global__ void __launch_bounds__(1024) fn_hc_reduce_act_fitq_r256(const __nv_bfloat16* __restrict__ YBF, int LDY, int TCOL,
+                                                                              const float* __restrict__ TAIL, int TSK, int T,
+                                                                              __nv_bfloat16* ACT, float* __restrict__ XS,
+                                                                              __nv_bfloat16* __restrict__ INJ, int M, int S, int LOW,
+                                                                              int HAS_INJ, HcFeed f) {
+    hc_reduce_act_fitq_impl<8, 256>(YBF, LDY, TCOL, TAIL, TSK, T, ACT, XS, INJ, M, S, LOW, HAS_INJ, f);
 }

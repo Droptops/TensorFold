@@ -440,6 +440,8 @@ pub fn Pass(comptime Tri: type) type {
                 const wb_fa = if (lw.attn_hc.down.fitq != null and std.meta.eql(keep.attn_hc, parts.HcKeep{})) blk: {
                     if (self.pending != null and self.pending_f32)
                         break :blk fp.foldedWbArgs(self, lw.attn_hc, 0, n, s.h, s.pss, eps, s.moe_f32, s.inj, 2);
+                    if (self.pending != null and !self.pending_f32)
+                        break :blk fp.foldedWbMoeArgs(self, lw.attn_hc, 0, n, s.h, s.pss, eps, s.y, s.inj, s.wts, s.slots - 1, s.slots);
                     if (self.pending == null and !self.pss_ready)
                         break :blk fp.foldedWbArgs(self, lw.attn_hc, 0, n, s.h, s.pss, eps, 0, 0, 3);
                     break :blk null;

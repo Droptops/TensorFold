@@ -18,6 +18,8 @@ pub const U1Fns = struct {
     fed_gu: [2]Function,
     fed_dn: [2]Function,
     fed_dn_sc: Function,
+    fed_gu_r2048: Function,
+    fed_dn_r512: Function,
 
     const dir_threads = [4]u32{ 128, 192, 128, 256 };
 
@@ -32,6 +34,8 @@ pub const U1Fns = struct {
             .fed_gu = .{ try mix_mod.function("tf_fitq_moe_u1f_gu_w6o2"), try mix_mod.function("tf_fitq_moe_u1f_gu_w8p1") },
             .fed_dn = .{ try mix_mod.function("tf_fitq_moe_u1f_dn_w4o3"), try mix_mod.function("tf_fitq_moe_u1f_dn_w6o2") },
             .fed_dn_sc = try mix_mod.function("tf_fitq_moe_u1f_dn_sc_w6o2"),
+            .fed_gu_r2048 = try mix_mod.function("tf_fitq_moe_u1f_gu_w8p1_r2048"),
+            .fed_dn_r512 = try mix_mod.function("tf_fitq_moe_u1f_dn_w8p1_r512"),
         };
     }
 };
@@ -112,6 +116,34 @@ fn u1FedDnSc(e: *const moe.Experts, s: Stream, p: moe.PlanArgs, dn: moe.Side, mx
     try launch.launch(e.u1.fed_dn_sc, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 192 }, .shared = smem }, s, &a);
 }
 
+fn u1FedGuR2048(e: *const moe.Experts, s: Stream, p: moe.PlanArgs, gu: moe.Side, mx: moe.MixArgs, f: moe.Feed, topk: u32, single: i32) !void {
+    const grid: u32 = topk * @as(u32, @intCast(@divExact(gu.n128, 128)));
+    const smem: u32 = 2048 * 4 + @as(u32, @intCast(f.d)) + 16;
+    var a: launch.Args = .{};
+    a.add(p);
+    a.add(gu);
+    a.add(mx);
+    a.add(f);
+    a.add(@as(i32, @intCast(topk)));
+    a.add(single);
+    try launch.launch(e.u1.fed_gu_r2048, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = smem }, s, &a);
+}
+
+fn u1FedDnR512(e: *const moe.Experts, s: Stream, p: moe.PlanArgs, dn: moe.Side, mx: moe.MixArgs, y: u64, ldy: u32, f: moe.Feed, topk: u32, single: i32) !void {
+    const grid: u32 = topk * @as(u32, @intCast(@divExact(dn.n128, 128)));
+    const smem: u32 = 8 * 512 + @as(u32, @intCast(f.d)) + 16;
+    var a: launch.Args = .{};
+    a.add(p);
+    a.add(dn);
+    a.add(y);
+    a.add(@as(i32, @intCast(ldy)));
+    a.add(mx);
+    a.add(f);
+    a.add(@as(i32, @intCast(topk)));
+    a.add(single);
+    try launch.launch(e.u1.fed_dn_r512, .{ .grid = .{ .x = grid, .y = 1, .z = 1 }, .block = .{ .x = 256 }, .shared = smem }, s, &a);
+}
+
 /// Zero-plan direct/fed 1-row (1u) routed MoE path for both uniform (`m_opt == null`) and mixed layers.
 pub fn runU1(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Layer, m_opt: ?moe.Mix, w: *const moe.Work, c: moe.Call, pg: moe.PlanArgs, gu: moe.Side, dn: moe.Side, xin: host.Rows, xdn: host.Rows, fd: bool) !void {
     if (c.y % 16 != 0 or c.ldy % 4 != 0 or c.ldy < @as(u32, @intCast(dn.n))) return error.FitqShape;
@@ -121,6 +153,13 @@ pub fn runU1(e: *const moe.Experts, k: *const Kernels, s: Stream, l: moe.Layer, 
     const dn_sc: i32 = if (m_opt) |m| (if (m.ndn == 1) @intFromEnum(m.dn[0]) else -1) else @intFromEnum(l.dn.code);
     const gu_wide = if (m_opt) |m| hasWideT56(m.gu[0..m.ngu]) else (l.gu.code == .t5 or l.gu.code == .t6);
     const dn_wide = if (m_opt) |m| hasWideT56(m.dn[0..m.ndn]) else (l.dn.code == .t5 or l.dn.code == .t6);
+    const fd_q4 = !fd and moe.fedU1Q4(l, c);
+    if (fd_q4) {
+        const fgu: moe.Feed = .{ .x = c.x, .ldx = @intCast(c.ldx), .d = @intCast(l.dims), .rows = 1, .isign = l.gu.signs, .sstride = 0 };
+        const fdn: moe.Feed = .{ .x = w.at(.hgu), .ldx = @intCast(2 * l.width), .d = @intCast(l.width), .rows = 1, .isign = l.dn.signs, .sstride = @intCast(l.dn.sstride) };
+        try u1FedGuR2048(e, s, pg, gu, mx_gu, fgu, c.topk, gu_sc);
+        return u1FedDnR512(e, s, pg, dn, mx_dn, c.y, c.ldy, fdn, c.topk, dn_sc);
+    }
     if (fd) {
         const fgu: moe.Feed = .{ .x = c.x, .ldx = @intCast(c.ldx), .d = @intCast(l.dims), .rows = 1, .isign = l.gu.signs, .sstride = 0 };
         try u1FedGu(e, k, s, pg, gu, mx_gu, fgu, c.topk, l.ranks, gu_sc);

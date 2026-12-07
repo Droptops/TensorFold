@@ -525,7 +525,8 @@ pub const Experts = struct {
 
     pub fn producesInput(l: Layer, w: *const Work, c: Call) bool {
         const small = if (l.mix) |m| mixedCall(l, m, c.rows, w.slots) else decodeCall(l, c.rows, w.slots);
-        return !(callTile(l, c, w.slots) == tile and small and fed(l, c));
+        const u1_q4 = c.rows == 1 and plansItself(l, c.rows, w.slots) and c.picks != 0 and fedU1Q4(l, c);
+        return !(callTile(l, c, w.slots) == tile and small and (fed(l, c) or u1_q4));
     }
 
     pub fn produceInput(k: *const Kernels, s: Stream, l: Layer, w: *const Work, c: Call) !void {
@@ -551,6 +552,12 @@ pub fn fed(l: Layer, c: Call) bool {
     return c.rows <= fed_rows and l.gu.rot_in == 512 and l.dn.rot_in == 128 and
         l.dims % 512 == 0 and l.dims / 512 <= gf_blocks and l.width % 128 == 0 and l.width / 128 <= gf_blocks and
         l.dims % 64 == 0 and l.width % 64 == 0 and c.x % 8 == 0 and c.ldx % 4 == 0 and (c.act == null or l.gu.code != .t3);
+}
+
+/// Inline rot_2048/512 eligibility for 1-row u1 routed MoE (.qwen4_moe: dims=2048, width=512).
+pub fn fedU1Q4(l: Layer, c: Call) bool {
+    return c.rows == 1 and l.gu.rot_in == 2048 and l.dims == 2048 and l.dn.rot_in == 512 and l.width == 512 and
+        c.act == null and c.act_rot == null and c.softcap == null and c.x % 16 == 0 and c.ldx % 8 == 0;
 }
 
 pub fn decodeCall(l: Layer, rows: usize, slots: usize) bool {

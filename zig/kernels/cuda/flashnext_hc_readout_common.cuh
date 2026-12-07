@@ -53,9 +53,12 @@ struct Args {
     const float* nscale;         // the normalize's fp32 gamma [WIDE]
     float eps;
     int pad2;
-    const void* wb_br; // folded hc_writeback branch: bf16 [rows][DM] (wb_mode 1) or fp32 [rows][DM] (wb_mode 2), else n
-    const uint16_t* wb_inj; // folded hc_writeback inject gates bf16 [rows][SS] (read before C_XQ, so safe to alias a.in
-    int wb_mode; // 0: off, 1: bf16 branch (MODE 5), 2: fp32 branch world=1 (MODE 4), 3: pss only (MODE 0)
+    const void* wb_br; // folded hc_writeback branch: bf16 [rows][DM] (wb_mode 1), fp32 [rows][DM] (wb_mode 2), or MoE Y [rows][slots][DM] (wb_mode 4)
+    const uint16_t* wb_inj; // folded hc_writeback inject gates bf16 [rows][SS] (read before C_XQ, so safe to alias a.inj
+    const float* wb_wts; // folded MoE writeback weights fp32 [rows][slots] (wb_mode 4)
+    int wb_mode; // 0: off, 1: bf16 branch (MODE 5), 2: fp32 branch world=1 (MODE 4), 3: pss only (MODE 0), 4: MoE (MODE 2)
+    int wb_topk; // wb_mode 4: inclusive topk (0..wb_topk)
+    int wb_slots; // wb_mode 4: slots stride
     int pad3;
 };
 

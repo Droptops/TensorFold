@@ -314,14 +314,167 @@ __device__ __forceinline__ void u1_gf_row_sc(const uint16_t* src, int D, const u
     }
 }
 
-// Inline-fed 1-row dispatch (ACT_KIND: 0=rot_in gu, 1=SiLU+rot128 dn, 2=softcap SwiGLU+rot128 dn).
+// Inline FWHT + int8 quant for D=2048, BS=2048 on NW=8 warps (256 threads, E=8), exact bit-parity with rot_2048_16.
+// Caller supplies exch[2048] floats (8 KiB) disjoint from dst[2048].
+template <int NW>
+__device__ __forceinline__ void u1_gf_row_2048(const uint16_t* src, const uint32_t* sg, float* exch, int8_t* dst,
+                                               float* amax_out, int* sum_out) {
+    using namespace tf_fitq;
+    static_assert(NW == 8, "rot_2048 requires 256 threads (8 warps, E=8)");
+    constexpr int NT = NW * 32, E = 8;
+    __shared__ float r_mx[NW];
+    __shared__ int r_sum[NW];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, base = tid * E;
+    const uint4 u = *reinterpret_cast<const uint4*>(src + base);
+    const uint32_t ww[4] = {u.x, u.y, u.z, u.w};
+    const uint32_t sbits = sg ? (sg[base >> 5] >> (base & 31)) : 0u;
+    float x[E];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x[2 * i] = fneg_if(bf2f_bits(uint16_t(ww[i])), (sbits >> (2 * i)) & 1u);
+        x[2 * i + 1] = fneg_if(bf2f_bits(uint16_t(ww[i] >> 16)), (sbits >> (2 * i + 1)) & 1u);
+    }
+#pragma unroll
+    for (int h = 1; h < E; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < E; ++j)
+            if (!(j & h)) {
+                const float a = x[j], b = x[j + h];
+                x[j] = fadd(a, b);
+                x[j + h] = fsub(a, b);
+            }
+#pragma unroll
+    for (int dl = 1; dl < 32; dl <<= 1) {
+        const uint32_t up = (lane & dl) ? 1u : 0u;
+#pragma unroll
+        for (int j = 0; j < E; ++j) {
+            const float y = __shfl_xor_sync(0xffffffffu, x[j], dl);
+            x[j] = fadd(y, fneg_if(x[j], up));
+        }
+    }
+    *reinterpret_cast<float4*>(exch + base) = make_float4(x[0], x[1], x[2], x[3]);
+    *reinterpret_cast<float4*>(exch + base + 4) = make_float4(x[4], x[5], x[6], x[7]);
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < E; ++k) x[k] = exch[k * NT + tid];
+#pragma unroll
+    for (int h = 1; h < E; h <<= 1)
+#pragma unroll
+        for (int k = 0; k < E; ++k)
+            if (!(k & h)) {
+                const float a = x[k], b = x[k + h];
+                x[k] = fadd(a, b);
+                x[k + h] = fsub(a, b);
+            }
+    float m = 0.f;
+#pragma unroll
+    for (int k = 0; k < E; ++k) {
+        const float a = fabsf(x[k]);
+        m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+    }
+    m = warp_max(m);
+    if (lane == 0) r_mx[w] = m;
+    __syncthreads();
+    float amax = r_mx[0];
+#pragma unroll
+    for (int i = 1; i < NW; ++i) amax = fmaxf(amax, r_mx[i]);
+    const bool bad = amax == __int_as_float(0x7F800000);
+    const float s = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
+    int sum = 0;
+#pragma unroll
+    for (int k = 0; k < E; ++k) {
+        const uint32_t r = f2u(fadd(fmul(bad ? 0.f : x[k], s), 12582912.f));
+        dst[k * NT + tid] = int8_t(r & 255u);
+        sum += int(int8_t(r & 255u));
+    }
+    sum = warp_isum(sum);
+    if (lane == 0) r_sum[w] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        int tot = 0;
+#pragma unroll
+        for (int i = 0; i < NW; ++i) tot += r_sum[i];
+        *amax_out = bad ? __int_as_float(0x7FFFFFFF) : amax;
+        *sum_out = tot;
+    }
+}
+
+// Inline SiLU + FWHT + int8 quant for D=512, BS=512 (single warp, 0 SMEM exchange), exact parity with moe_act_512_8.
+__device__ __forceinline__ void u1_gf_row_act512(const uint16_t* src, const uint32_t* sg, int8_t* dst,
+                                                 float* amax_out, int* sum_out) {
+    using namespace tf_fitq;
+    if ((threadIdx.x >> 5) != 0) return;
+    constexpr int VL = 16;
+    const int lane = threadIdx.x & 31, base = lane * VL;
+    float x[VL];
+#pragma unroll
+    for (int k = 0; k < VL; k += 4) {
+        const uint2 v = tf_q35::mlp_act4(reinterpret_cast<const __nv_bfloat16*>(src),
+                                         reinterpret_cast<const __nv_bfloat16*>(src) + 512, base + k);
+        x[k] = bf2f_bits(uint16_t(v.x));
+        x[k + 1] = bf2f_bits(uint16_t(v.x >> 16));
+        x[k + 2] = bf2f_bits(uint16_t(v.y));
+        x[k + 3] = bf2f_bits(uint16_t(v.y >> 16));
+    }
+    if (sg) {
+#pragma unroll
+        for (int j = 0; j < VL; ++j) x[j] = fneg_if(x[j], (sg[(base + j) >> 5] >> ((base + j) & 31)) & 1u);
+    }
+#pragma unroll
+    for (int h = 1; h < VL; h <<= 1)
+#pragma unroll
+        for (int j = 0; j < VL; ++j)
+            if (!(j & h)) {
+                const float a = x[j], b = x[j + h];
+                x[j] = fadd(a, b);
+                x[j + h] = fsub(a, b);
+            }
+#pragma unroll
+    for (int dl = 1; dl < 32; dl <<= 1) {
+        const uint32_t up = (lane & dl) ? 1u : 0u;
+#pragma unroll
+        for (int j = 0; j < VL; ++j) {
+            const float y = __shfl_xor_sync(0xffffffffu, x[j], dl);
+            x[j] = fadd(y, fneg_if(x[j], up));
+        }
+    }
+    float m = 0.f;
+#pragma unroll
+    for (int j = 0; j < VL; ++j) {
+        const float a = fabsf(x[j]);
+        m = fmaxf(m, a == a ? a : __int_as_float(0x7F800000));
+    }
+    const float amax = warp_max(m);
+    const bool bad = amax == __int_as_float(0x7F800000);
+    const float s = amax > 0.f && !bad ? fdiv(127.f, amax) : 0.f;
+    int sum = 0;
+#pragma unroll
+    for (int k = 0; k < VL; k += 4) {
+        uint32_t r[4];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) {
+            r[q] = f2u(fadd(fmul(bad ? 0.f : x[k + q], s), 12582912.f));
+            sum += int(int8_t(r[q] & 255u));
+        }
+        *reinterpret_cast<uint32_t*>(dst + base + k) =
+            __byte_perm(__byte_perm(r[0], r[1], 0x0040), __byte_perm(r[2], r[3], 0x0040), 0x5410);
+    }
+    sum = warp_isum(sum);
+    if (lane == 0) {
+        *amax_out = bad ? __int_as_float(0x7FFFFFFF) : amax;
+        *sum_out = sum;
+    }
+}
+
+// Inline-fed 1-row dispatch (ACT_KIND: 0=rot_in gu, 1=SiLU+rot dn, 2=softcap SwiGLU+rot128 dn).
 template <bool DOWN, int NW, bool PIPE_T56, int BS, int ACT_KIND>
 __device__ __forceinline__ void run_u1_fed(const tf_fitq::MoePlan& p, const tf_fitq::MoeSide& m, float* y, int ldy,
                                            const MoeMix& mx, const tf_fitq::GxFeed& f, float gc, float uc, int topk,
                                            int single_code) {
     extern __shared__ int4 sm_raw[];
     int* sm = reinterpret_cast<int*>(sm_raw);
-    int8_t* fx = reinterpret_cast<int8_t*>(sm + NW * 128);
+    constexpr int SM_PRE = (BS == 2048) ? (2048 * 4) : (NW * 128 * 4);
+    int8_t* fx = reinterpret_cast<int8_t*>(sm_raw) + SM_PRE;
     float* famax = reinterpret_cast<float*>(fx + f.D);
     int* fsum = reinterpret_cast<int*>(famax + 1);
     if constexpr (!DOWN) {
@@ -336,6 +489,10 @@ __device__ __forceinline__ void run_u1_fed(const tf_fitq::MoePlan& p, const tf_f
     const uint16_t* src = DOWN ? (f.x + size_t(pair) * f.ldx) : f.x;
     if constexpr (ACT_KIND == 2) {
         u1_gf_row_sc<BS, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
+    } else if constexpr (!DOWN && BS == 2048) {
+        u1_gf_row_2048<NW>(src, sg, reinterpret_cast<float*>(sm_raw), fx, famax, fsum);
+    } else if constexpr (DOWN && BS == 512 && ACT_KIND == 1) {
+        u1_gf_row_act512(src, sg, fx, famax, fsum);
     } else {
         tf_fitq::gf_row_impl<BS, ACT_KIND, NW>(src, f.D, sg, fx, famax, fsum, gc, uc);
     }

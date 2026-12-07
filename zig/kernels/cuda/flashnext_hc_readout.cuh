@@ -533,3 +533,5 @@ extern "C" __global__ void fn_hc_inject_fitq(const float* __restrict__ TAIL, int
     v = rbf(__fdiv_rn(rbf(v), static_cast<float>(S)));
     INJ[static_cast<long long>(r) * S + c] = __float2bfloat16_rn(__fmul_rn(2.0f, bsig(v)));
 }
+
+#include "flashnext_hc_readout_w8192.cuh"

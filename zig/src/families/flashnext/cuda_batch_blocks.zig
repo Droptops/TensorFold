@@ -241,8 +241,18 @@ pub fn moeBlockKeep(self: anytype, lw: *const Layer, keep: LayerKeep) !void {
         const glue = self.tri.own orelse return error.NativeGlueRequired;
         const experts = lw.native_experts.?.experts.count;
         const hidden = lw.native_experts.?.experts.dims;
-        try glue.route.logits(self.stream, s.mixed, hidden, lw.router.ptr, s.router_l, n, hidden, experts + 1);
-        try glue.route.topk(self.stream, s.router_l, experts + 1, experts, s.slots - 1, s.picks, s.wts, s.slots, n, true);
+        if (@import("cuda_glue.zig").Glue.routeFuseOn() and cuda.route_rows.canFuse(n, hidden, experts, s.slots - 1) and s.router_arrive != 0) {
+            const owned = &lw.native_experts.?.experts;
+            if (lw.native_experts.?.world != 1) {
+                try glue.route.fusedDecode(self.stream, s.mixed, hidden, lw.router.ptr, s.router_l, n, hidden, experts + 1, experts, s.slots - 1, s.picks, s.wts, s.slots, true, s.picks_ep, owned.first, owned.stride, owned.count, s.router_arrive);
+                ep_ready = true;
+            } else {
+                try glue.route.fusedDecode(self.stream, s.mixed, hidden, lw.router.ptr, s.router_l, n, hidden, experts + 1, experts, s.slots - 1, s.picks, s.wts, s.slots, true, 0, 0, 1, 0, s.router_arrive);
+            }
+        } else {
+            try glue.route.logits(self.stream, s.mixed, hidden, lw.router.ptr, s.router_l, n, hidden, experts + 1);
+            try glue.route.topk(self.stream, s.router_l, experts + 1, experts, s.slots - 1, s.picks, s.wts, s.slots, n, true);
+        }
     } else if (fuse_glue) |g| {
         const ep = if (lw.native_experts) |*native| if (native.world != 1) &native.experts else null else null;
         if (ep) |owned| {

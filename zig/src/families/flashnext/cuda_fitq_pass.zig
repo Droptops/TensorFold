@@ -137,11 +137,13 @@ pub fn feedOn() bool {
 /// The producer rows hc_w's down takes from writebackNorm, or null when its read-out runs the producer itself.
 pub fn downFeed(pass: anytype, hc_w: HcW) ?@import("cuda_glue.zig").HcFeed {
     const glue = g_feed;
-    if (hc_w.down.k != wide or !feedOn() or pass.tri.own == null) return null;
+    const is_w8192 = hc_w.down.k == glue.feed_down_w8192.d;
+    if ((hc_w.down.k != wide and !is_w8192) or !feedOn() or pass.tri.own == null) return null;
     const kit = pass.k.fitq orelse return null;
     const f = hc_w.down.fitq orelse return null;
     const t = kit.table(f.first(), kit.ybf) catch return null;
-    const l = Kit.fedLaunch(t, glue.feed_down.d, glue.feed_down.rot_in) orelse return null;
+    const fg = if (is_w8192) glue.feed_down_w8192 else glue.feed_down;
+    const l = Kit.fedLaunch(t, fg.d, fg.rot_in) orelse return null;
     return .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum };
 }
 
@@ -159,7 +161,8 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     const up = hc_w.up.fitq orelse return error.UnexpectedTensor;
     const inj_ptr = if (hc_w.has_inj == 1) s.inj else s.act;
     const glue = pass.tri.own;
-    if (hc_w.down.k != wide or !feedOn() or glue == null) {
+    const is_w8192 = hc_w.down.k == g_feed.feed_down_w8192.d and hc_w.up.k == g_feed.feed_up_w8192.d;
+    if ((hc_w.down.k != wide and !is_w8192) or !feedOn() or glue == null) {
         if (glue) |g| {
             const f = hc_w.down.fitq orelse return error.UnexpectedTensor;
             const cols = hc_w.up.k + hc_w.has_inj * streams;
@@ -205,6 +208,11 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
     var tsk: usize = 1;
     var tn: usize = 0;
     var tcol: usize = hc_w.n_down;
+    const fg_dn = if (is_w8192) g_feed.feed_down_w8192 else g_feed.feed_down;
+    const fg_up = if (is_w8192) g_feed.feed_up_w8192 else g_feed.feed_up;
+    const hc_wide: usize = fg_dn.d;
+    const hc_low: usize = fg_up.d;
+    const hc_dims: usize = hc_wide / streams;
     const side = if (tailSideOn() and fused == null) s.side else null;
     if (f.tail) |tw| {
         const ts = if (side) |x| x.stream else pass.stream;
@@ -213,7 +221,7 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
             try x.stream.wait(x.fork);
         }
         // prompt rows: the tail's K slices on their own blocks (sk times the fused plan's few), summed by the reduce
-        tsk = if (tailSpreadOn()) try pass.k.native_lane.matmulSlicesSpread(ts, s.norm, wide, n, tw, kit.tail, s.native_part) else try pass.k.nativeSlices(ts, s.norm, wide, n, tw, kit.tail, s.native_part);
+        tsk = if (tailSpreadOn()) try pass.k.native_lane.matmulSlicesSpread(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part) else try pass.k.nativeSlices(ts, s.norm, hc_wide, n, tw, kit.tail, s.native_part);
         if (tsk > 1) tail = s.native_part;
         tn = tw.n;
         tcol = f.tail_col;
@@ -226,23 +234,27 @@ pub fn readoutFed(pass: anytype, hc_w: HcW, r0: usize, n: usize, fed: bool) !voi
         return;
     }
     // the down's producer: from writebackNorm (fed), else at feed_down's geometry when it fits, else produce's own
-    if (Kit.fedLaunch(dt, g_feed.feed_down.d, g_feed.feed_down.rot_in)) |l| {
+    if (Kit.fedLaunch(dt, fg_dn.d, fg_dn.rot_in)) |l| {
         if (!fed) {
-            const feed: g_feed.HcFeed = .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum };
-            // decode rows: five CTAs a row (a Hadamard block each); more rows: a block a row
-            if (spreadOn() and n <= g_feed.Glue.spread_rows and kit.spread != null) {
-                try g.hcRotDownSpread(pass.stream, s.norm, n, feed, g_feed.Glue.spreadAt(kit.spread.?.ptr));
-            } else try g.hcRotDown(pass.stream, s.norm, n, feed);
-        }
-        try kit.runFed(pass.stream, l, n);
+            if (is_w8192) {
+                try kit.run(pass.stream, dt, s.norm, n);
+            } else {
+                const feed: g_feed.HcFeed = .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum };
+                // decode rows: five CTAs a row (a Hadamard block each); more rows: a block a row
+                if (spreadOn() and n <= g_feed.Glue.spread_rows and kit.spread != null) {
+                    try g.hcRotDownSpread(pass.stream, s.norm, n, feed, g_feed.Glue.spreadAt(kit.spread.?.ptr));
+                } else try g.hcRotDown(pass.stream, s.norm, n, feed);
+                try kit.runFed(pass.stream, l, n);
+            }
+        } else try kit.runFed(pass.stream, l, n);
     } else if (fed) return error.UnexpectedTensor else try kit.run(pass.stream, dt, s.norm, n);
     if (f.tail != null) if (side) |x| try pass.stream.wait(x.join);
     // the up's producer rows from the reduce when its geometry is feed_up's
-    const ul = Kit.fedLaunch(ut, g_feed.feed_up.d, g_feed.feed_up.rot_in);
+    const ul = Kit.fedLaunch(ut, fg_up.d, fg_up.rot_in);
     const feed: ?g_feed.HcFeed = if (ul) |l| .{ .isign = l.isign, .xq = kit.x.xq, .ldq = @intCast(kit.x.ldx), .xamax = kit.x.amax, .xsum = kit.x.sum } else null;
-    try g.hcReduceActFitq(pass.stream, kit.ybf, hc_w.n_down, tcol, tail, tsk, tn, s.act, s.xs_act, inj_ptr, n, streams, low, hc_w.has_inj, feed);
+    try g.hcReduceActFitq(pass.stream, kit.ybf, hc_w.n_down, tcol, tail, tsk, tn, s.act, s.xs_act, inj_ptr, n, streams, hc_low, hc_w.has_inj, feed);
     if (ul) |l| try kit.runFed(pass.stream, l, n) else try kit.run(pass.stream, ut, s.act, n);
-    try pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, dims, streams);
+    try pass.tri.hcDenseMix(s.hc_up, s.norm, s.mixed, s.xsm, n, hc_dims, streams);
 }
 
 /// On by default: a decode down producer spreads a row over five CTAs (same bits); TF_FLASHNEXT_HC_SPREAD=0: one block.
@@ -328,6 +340,19 @@ pub fn foldedWbArgs(pass: anytype, hc_w: HcW, r0: usize, n: usize, h: u64, pss: 
     return fa;
 }
 
+/// foldedArgs with MoE hc_writeback folded in (wb_mode: 4, w8192 only).
+pub fn foldedWbMoeArgs(pass: anytype, hc_w: HcW, r0: usize, n: usize, h: u64, pss: u64, eps: f32, wb_y: u64, wb_inj: u64, wb_wts: u64, topk: usize, sl: usize) ?Folded {
+    if (!wbFoldOn() or hc_w.down.k != g_feed.feed_down_w8192.d) return null;
+    var fa = foldedArgs(pass, hc_w, r0, n, h, pss, eps) orelse return null;
+    fa.a.wb_br = wb_y;
+    fa.a.wb_inj = wb_inj;
+    fa.a.wb_wts = wb_wts;
+    fa.a.wb_mode = 4;
+    fa.a.wb_topk = @intCast(topk);
+    fa.a.wb_slots = @intCast(sl);
+    return fa;
+}
+
 /// The fused read-out's arguments when this read-out fits it: one launch a table (plain8, one matrix), the
 fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp.Table, n: usize, kit: *const Kit) ?g_feed.ReadoutArgs {
     if (!fusedOn() or n == 0 or n > g_feed.readout.rows or kit.hro == 0) return null;
@@ -335,14 +360,18 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
     const dl = dt.l[0];
     const ul = ut.l[0];
     if (dl.nseg != 1 or ul.nseg != 1 or dl.code != ul.code) return null;
-    const rp = g.readoutPlanOf(dl.code) orelse return null;
+    const is_w8192 = dl.k == g_feed.feed_down_w8192.d and dl.rot_in == g_feed.feed_down_w8192.rot_in and
+        ul.k == g_feed.feed_up_w8192.d and ul.rot_in == g_feed.feed_up_w8192.rot_in;
+    const is_w10240 = dl.k == wide and dl.rot_in == g_feed.feed_down.rot_in and
+        ul.k == low and ul.rot_in == g_feed.feed_up.rot_in;
+    if (!is_w8192 and !is_w10240) return null;
+    const rp = (if (is_w8192) g.readoutPlanW8192Of(dl.code) else g.readoutPlanOf(dl.code)) orelse return null;
     if (n >= g_feed.readout.v_from and !rp.v) return null;
-    if (dl.k != wide or dl.rot_in != g_feed.feed_down.rot_in or ul.k != low or ul.rot_in != g_feed.feed_up.rot_in) return null;
     // the plan's own segments (Kit.tabs on the host), passed by value
     const dn = kit.tabs.items[dl.tab][0];
     const us = kit.tabs.items[ul.tab][0];
-    if (dn.n != low or us.n != wide or us.ldo != wide) return null;
-    if (if (f.tail != null) f.tail_col != low else hc_w.has_inj != 0) return null;
+    if (dn.n != ul.k or us.n != dl.k or us.ldo != dl.k) return null;
+    if (if (f.tail != null) f.tail_col != ul.k else hc_w.has_inj != 0) return null;
     var a: g_feed.ReadoutArgs = .{
         .dn = dn,
         .up = us,
@@ -359,9 +388,9 @@ fn fusedArgs(g: anytype, s: anytype, hc_w: HcW, f: anytype, dt: fp.Table, ut: fp
         .flags = roFlags(),
     };
     // the inject tail in the launch: the native lane's plain BF16 tile at these rows (fewer than its fused 256; the pla
-    if (f.tail) |tw| if (hc_w.has_inj == 1 and tw.mode == .bf16 and tw.scale == 1.0 and tw.n == streams and tw.k == wide) {
+    if (f.tail) |tw| if (hc_w.has_inj == 1 and tw.mode == .bf16 and tw.scale == 1.0 and tw.n == streams and tw.k == dl.k) {
         const sk = cuda.qmmf.slices(tw);
-        if (sk <= g_feed.readout.tail_slices and (wide / 64) % sk == 0) {
+        if (sk <= g_feed.readout.tail_slices and (dl.k / 64) % sk == 0) {
             a.tail_w = tw.codes;
             a.inj = s.inj;
             a.tail_sk = @intCast(sk);

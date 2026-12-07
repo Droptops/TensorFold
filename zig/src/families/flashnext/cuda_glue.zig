@@ -33,9 +33,12 @@ pub const HcFeed = feed_.HcFeed;
 pub const FeedGeometry = feed_.FeedGeometry;
 pub const feed_down = feed_.feed_down;
 pub const feed_up = feed_.feed_up;
+pub const feed_down_w8192 = feed_.feed_down_w8192;
+pub const feed_up_w8192 = feed_.feed_up_w8192;
 pub const rows_from = feed_.rows_from;
 pub const wbnRows = feed_.wbnRows;
 pub const readout = feed_.readout;
+pub const readout_w8192 = feed_.readout_w8192;
 pub const ReadoutArgs = feed_.ReadoutArgs;
 pub const ReadoutPlan = feed_.ReadoutPlan;
 
@@ -62,6 +65,8 @@ pub const Glue = struct {
     f: Fns,
     /// The fused read-out's plan for plain8 (null: this device runs the launches it replaces).
     hro: ?feed_.ReadoutPlan = null,
+    /// Fused wide=8192, low=256 plain8 read-out plan (major >= 8, fits 99 KiB SMEM at 2 CTAs/SM).
+    hro_w8192: ?feed_.ReadoutPlan = null,
     /// True on sm_80+ where flashnext_hc_bf16.cuh's cp.async / ldmatrix kernels are built and configured.
     bf16_hc_fast: bool = false,
     /// The device's multiprocessors (fn_hc_dense_mix_lut's grid).
@@ -85,6 +90,7 @@ pub const Glue = struct {
         g.f = try fns_mod.loadFns(&g.hc, &g.attn);
         try lanes_.allowShared(&g.f);
         g.hro = null;
+        g.hro_w8192 = null;
         var dev: cuda.abi.Device = 0;
         try d.check(d.api.cuCtxGetDevice(&dev), "cuCtxGetDevice");
         var major: c_int = 0;
@@ -98,12 +104,23 @@ pub const Glue = struct {
                 try f.setAttribute(.preferred_shared_memory_carveout, 100);
             }
         }
-        if (major == 8) { // the read-out's kernels are built for sm_80 on (empty below); two CTAs an SM need sm_80's sh
-            try g.f.readout_p8.allowDynamicShared(feed_.readout.smem_most);
-            try g.f.readout_v8.allowDynamicShared(feed_.readout.smem_most);
-            try g.f.readout_p8.setAttribute(.preferred_shared_memory_carveout, 100);
-            try g.f.readout_v8.setAttribute(.preferred_shared_memory_carveout, 100);
-            g.hro = try feed_.readoutPlan(g.f.readout_p8, g.f.readout_v8, .plain8, @intCast(@max(sms, 1)));
+        if (major >= 8) {
+            var smem_optin: c_int = 0;
+            d.check(d.api.cuDeviceGetAttribute(&smem_optin, .max_shared_memory_per_block_optin, dev), "cuDeviceGetAttribute") catch {};
+            if (smem_optin >= @as(c_int, @intCast(feed_.readout.smem_most))) {
+                try g.f.readout_p8.allowDynamicShared(feed_.readout.smem_most);
+                try g.f.readout_v8.allowDynamicShared(feed_.readout.smem_most);
+                try g.f.readout_p8.setAttribute(.preferred_shared_memory_carveout, 100);
+                try g.f.readout_v8.setAttribute(.preferred_shared_memory_carveout, 100);
+                g.hro = try feed_.readoutPlan(g.f.readout_p8, g.f.readout_v8, .plain8, @intCast(@max(sms, 1)));
+            }
+            if (smem_optin >= @as(c_int, @intCast(feed_.readout_w8192.smem_most))) {
+                try g.f.readout_p8_w8192.allowDynamicShared(feed_.readout_w8192.smem_most);
+                try g.f.readout_v8_w8192.allowDynamicShared(feed_.readout_w8192.smem_most);
+                try g.f.readout_p8_w8192.setAttribute(.preferred_shared_memory_carveout, 100);
+                try g.f.readout_v8_w8192.setAttribute(.preferred_shared_memory_carveout, 100);
+                g.hro_w8192 = try feed_.readoutPlanW8192(g.f.readout_p8_w8192, g.f.readout_v8_w8192, .plain8, @intCast(@max(sms, 1)));
+            }
         }
         return g;
     }
@@ -111,6 +128,11 @@ pub const Glue = struct {
     /// The fused read-out's plan for `code` on this device, or null.
     pub fn readoutPlanOf(g: *const Glue, code: cuda.fitq.Code) ?feed_.ReadoutPlan {
         return if (code == .plain8) g.hro else null;
+    }
+
+    /// The fused wide=8192 read-out's plan for `code` on this device, or null.
+    pub fn readoutPlanW8192Of(g: *const Glue, code: cuda.fitq.Code) ?feed_.ReadoutPlan {
+        return if (code == .plain8) g.hro_w8192 else null;
     }
 
     pub fn deinit(g: *Glue) void {
