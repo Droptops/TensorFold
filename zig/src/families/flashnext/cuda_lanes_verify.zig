@@ -8,7 +8,7 @@ const be = lanes.backend;
 const fast = @import("cuda_window_fast.zig");
 
 /// Windows a shared pass takes at most (a round's streams).
-const round_streams = 32;
+const round_streams = 64;
 
 fn canPick(self: anytype) bool {
     if (comptime !@hasField(@TypeOf(self.*), "engine")) return false;

@@ -9,7 +9,7 @@ const lanes_draft = @import("cuda_lanes_draft.zig");
 const draws = @import("cuda_lanes_draws.zig");
 const fast = @import("cuda_window_fast.zig");
 const mtp_ops = @import("cuda_mtp_ops.zig");
-const round_streams: usize = 32;
+const round_streams: usize = 64;
 
 pub fn Hooks(comptime Tri: type, comptime Cuda: type, comptime dropLane: anytype) type {
     return struct {

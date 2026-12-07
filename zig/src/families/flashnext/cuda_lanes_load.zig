@@ -17,14 +17,17 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     var load_cache = @import("core").checkpoint.cache.Load.begin(io, o.tp > 1);
     defer load_cache.deinit();
     const Cuda = F.Cuda;
-    const round_streams = 32;
+    const round_streams = 64;
 
     if (o.context > prompt.max_tokens) return error.ContextOverWindow;
     if (o.segments != 1) return error.UnsupportedOption;
     if (o.tp != 1 and o.tp != 2) return error.FlashNextRanksOverTwo;
     if (o.rank >= o.tp) return error.BadRank;
-    // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 (8192) or --
-    const chunk = try @import("cuda_chunk.zig").soloRowsFor(try prompt.chunkRows(), o.one_stream and o.tp == 1, o.tp == 2 and !o.slide);
+    // refused before the stream, the glue or a captured set loads: the largest pass, wider at TP1 (up to 8192, fitted
+    // to card room) or TP2 (4096) without --slide
+    const busy_asked = @import("sys").environment.rawText("TF_FLASHNEXT_CHUNK") != null;
+    const multi_solo = o.tp == 1 and !o.slide and !o.one_stream and o.room != null;
+    const chunk = try @import("cuda_chunk.zig").soloRowsFor(try prompt.chunkRows(), (o.one_stream and o.tp == 1) or multi_solo, o.tp == 2 and !o.slide);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
     const checked = try config.read(gpa, io, dir);
     const mode = checked.mode;
@@ -123,16 +126,23 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     }
     errdefer if (own.head) |h| h.deinit();
     const window = @min(o.context + mtp.max_rows, prompt.max_tokens);
-    // a lone stream's wider prompt pass (TF_FLASHNEXT_CHUNK_SOLO): its scratch under a cap leaving one stream at the
+    // wider prompt pass (TF_FLASHNEXT_CHUNK_SOLO): its scratch under a cap leaving room for admitted streams
     if (o.room != null and o.tp == 1 and !o.slide and e.chunk > e.busy_chunk) {
         const room = o.room.?;
         const fit = @import("cuda_solo_fit.zig");
         const start = e.chunk;
         const left = room.read(room.ctx) orelse return error.FlashNextRoomUnread;
         const used = cuda.usage(false);
+        const pt = try @import("cuda_pages.zig").pageTest();
+        const ring_b: u64 = if (o.drafter != null) @import("dflash.zig").ring_bytes else 0;
+        const one_seq: u64 = try prompt.seqBytesPaged(window, pt, e.heads) + ring_b + visionBytes(o);
+        const fit_seq: u64 = if (o.one_stream) one_seq else blk: {
+            const streams_n: u64 = @max(1, @as(u64, o.requested_lanes));
+            const per_s: u64 = try prompt.seqBytesPaged(@min(window, 4096), pt, e.heads) + ring_b;
+            break :blk @max(one_seq, streams_n * per_s + visionBytes(o));
+        };
         const after: fit.After = .{
-            .seq = try prompt.seqBytesPaged(window, try @import("cuda_pages.zig").pageTest(), e.heads) +
-                (if (o.drafter != null) @import("dflash.zig").ring_bytes else 0) + visionBytes(o),
+            .seq = fit_seq,
             .window = window,
             .heads = e.heads,
             .draft_n = if (own.head) |h| h.ids.len else null,
@@ -141,7 +151,8 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         };
         const got = try fit.fit(fit.Trial{ .e = e, .window = window, .context = o.context }, fit.Limits{}, start, e.busy_chunk, used.device + used.host, left, after, @import("cuda_chunk.zig").soloAsked());
         e.chunk = got.rows;
-        if (got.shrunk) std.log.info("flashnext: a lone stream's prompt passes of {d} rows, not {d}: the wider pass's scratch and one stream at a {d}-token window exceed the {d:.2} GiB left on the card", .{ got.rows, start, window, @as(f64, @floatFromInt(left)) / (1 << 30) });
+        if (!busy_asked and multi_solo and e.chunk > e.busy_chunk) e.busy_chunk = @min(e.chunk, 4096);
+        if (got.shrunk) std.log.info("flashnext: prompt passes of {d} rows, not {d}: the wider pass's scratch and stream caches exceed the {d:.2} GiB left on the card", .{ got.rows, start, @as(f64, @floatFromInt(left)) / (1 << 30) });
     }
     if (o.room != null and o.tp == 2 and !o.slide and e.chunk > e.busy_chunk) {
         const room = o.room.?;
@@ -154,7 +165,7 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
             std.log.info("flashnext: two-card solo prompt passes kept at {d} rows, not {d}: {d:.2} GiB left on the tighter card is below the 8.00 GiB solo floor", .{ got, start, @as(f64, @floatFromInt(left)) / (1 << 30) });
         }
     }
-    if (e.chunk != e.busy_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
+    if (e.chunk != e.busy_chunk or e.chunk != prompt.batch.default_chunk) std.log.info("flashnext: prompt passes of {d} rows, {d} while another stream decodes", .{ e.chunk, e.busy_chunk });
     // --drafter: DFlash2 drafts in place of the head's chains (the head stays loaded: its draws verify the windows); at
     if (o.drafter) |ddir| {
         const follower = o.tp == 2 and o.rank == 1;

@@ -29,7 +29,7 @@ struct PleLane {
     int row0, rows;
 };
 struct PleLanes {
-    PleLane l[MAXL];
+    PleLane l[MAXL_P];
     int n;
     int _pad[3];
 };

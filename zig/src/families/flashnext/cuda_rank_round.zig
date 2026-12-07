@@ -9,7 +9,7 @@ const Action = lockstep.Action;
 pub const Kind = enum(u8) { decode = 1, window = 2, windows = 3, draft = 4 };
 
 /// Lanes a frame takes at most (a round's streams), and at most with drafter blocks (a DFlash2 block pass).
-pub const max_lanes = 32;
+pub const max_lanes = 64;
 pub const max_drafter_lanes = 16;
 /// A lane's drafter block: DFlash2's (dflash_frame.Lane, 40 bytes used, the rest 0), opaque to the frame.
 pub const block_bytes = 64;

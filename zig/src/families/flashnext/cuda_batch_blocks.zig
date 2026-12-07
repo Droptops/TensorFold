@@ -54,16 +54,21 @@ pub fn pleBlock(self: anytype, lw: *const Layer, ids: []const u32) !void {
         try self.shiftWindow(self.seq.tail.ptr, s.ple_nrow, lw.key.n, n, ple_tail_n, lw.key.n);
         return;
     }
-    if (self.lanes_gdn_staged) {
+    if (self.lanes_gdn_staged or self.lanes_gdn_wide) {
         const gdn_lanes = @import("cuda_batch_gdn_lanes.zig");
         const ple_tab: u64 = s.gdn_lanes_tab + gdn_lanes.ple_off;
-        const nl: u32 = if (@import("cuda_window_graph.zig").sharedFlexOn()) batch_lanes.bucketLanes(self.lanes.len) else @intCast(self.lanes.len);
+        const nl: u32 = if (self.lanes_gdn_staged and @import("cuda_window_graph.zig").sharedFlexOn()) batch_lanes.bucketLanes(self.lanes.len) else @intCast(self.lanes.len);
+        var row_cap: u32 = self.lanes_gdn_row_cap;
+        if (!self.lanes_gdn_staged) {
+            row_cap = 1;
+            for (self.lanes) |l| row_cap = @max(row_cap, @as(u32, @intCast(l.rows)));
+        }
         var ac: cuda.Args = .{};
         inline for (.{ s.ple_gated, s.ple_pss, lw.nc.ptr, lw.ple_cw.ptr, s.h, s.h, s.ple_nrow }) |v| ac.add(v);
         ac.add(eps);
         inline for (.{ lw.val.n, streams, 4, 3 }) |v| ac.add(cint(v));
         ac.add(ple_tab);
-        try cuda.launch.launch(self.k.ple_conv_lanes, .{ .grid = .{ .x = self.lanes_gdn_row_cap, .y = @intCast(cdiv(lw.key.n, 512)), .z = nl }, .block = .{ .x = 512 } }, self.stream, &ac);
+        try cuda.launch.launch(self.k.ple_conv_lanes, .{ .grid = .{ .x = row_cap, .y = @intCast(cdiv(lw.key.n, 512)), .z = nl }, .block = .{ .x = 512 } }, self.stream, &ac);
         var as: cuda.Args = .{};
         as.add(s.ple_nrow);
         as.add(cint(lw.key.n));

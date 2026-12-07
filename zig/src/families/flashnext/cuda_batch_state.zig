@@ -50,11 +50,11 @@ pub const pocket_stride: usize = 128;
 /// Prompt rows one fused attention launch takes (their selections staged att_rows at a time).
 pub const fused_rows: usize = 1024;
 /// Lanes one attention launch takes at once (fn_lanes MAX); the table: [lane][4] cache addresses, ints, row lanes.
-pub const attn_lanes: usize = 32;
+pub const attn_lanes: usize = 64;
 pub const lanes_ptrs: usize = (wt.layers_n / 4) * attn_lanes * 4 * 8;
 pub const lanes_bytes: usize = lanes_ptrs + (4 * attn_lanes + att_rows) * 4;
-/// Staged device table for shared-graph DeltaNet + PLE lanes: linear_n * sizeof(GdnLanesP=4616) + sizeof(PleLanes=528).
-pub const gdn_lanes_bytes: usize = linear_n * 4616 + 528;
+/// Staged device table for shared-graph DeltaNet + PLE lanes: linear_n * sizeof(GdnLanesP=4616) + sizeof(PleLanes=2064).
+pub const gdn_lanes_bytes: usize = linear_n * 4616 + 2064;
 /// Rows a pass holds at most unless asked for more.
 pub const default_chunk: usize = 1536;
 /// The most rows TF_FLASHNEXT_CHUNK may ask for (the largest measured pass; its scratch is about 13 GiB more).

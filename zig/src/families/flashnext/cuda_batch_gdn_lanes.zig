@@ -18,13 +18,13 @@ pub const GdnLanes = extern struct { l: [gdn_lanes_max]GdnLane = @splat(.{}), n:
 pub const GdnLanesP = extern struct { l: [gdn_lanes_max_p]GdnLane = @splat(.{}), n: c_int = 0 };
 /// Batched PLE lane descriptor (fn_lanes::PleLane / PleLanes in flashnext_gdn_lanes.cuh).
 pub const PleLane = extern struct { tail: u64 = 0, keep_tail: u64 = 0, keep_nrow: u64 = 0, row0: c_int = 0, rows: c_int = 0 };
-pub const PleLanes = extern struct { l: [gdn_lanes_max]PleLane = @splat(.{}), n: c_int = 0, _pad: [3]c_int = .{ 0, 0, 0 } };
+pub const PleLanes = extern struct { l: [gdn_lanes_max_p]PleLane = @splat(.{}), n: c_int = 0, _pad: [3]c_int = .{ 0, 0, 0 } };
 /// Byte offset of PleLanes inside Scratch.gdn_lanes_tab (after all linear layers' GdnLanesP tables).
 pub const ple_off: usize = wt.linear_n * @sizeOf(GdnLanesP);
 
 comptime {
     std.debug.assert(@sizeOf(GdnLane) == 72 and @sizeOf(GdnLanes) == 1160 and @sizeOf(GdnLanesP) == 4616);
-    std.debug.assert(@sizeOf(PleLane) == 32 and @sizeOf(PleLanes) == 528);
+    std.debug.assert(@sizeOf(PleLane) == 32 and @sizeOf(PleLanes) == 2064);
     std.debug.assert(ple_off + @sizeOf(PleLanes) <= parts.gdn_lanes_bytes);
 }
 
@@ -197,7 +197,18 @@ pub fn stageGdnWide(self: anytype) !void {
         max_li = @max(max_li, li + 1);
     }
     if (max_li == 0) return;
+    var pt: PleLanes = .{ .n = @intCast(self.lanes.len) };
+    const fuse_ple = rollbackStageOn();
+    var ple_row0: usize = 0;
+    for (self.lanes, pt.l[0..self.lanes.len]) |l, *x| {
+        const keep_tail: u64 = if (fuse_ple) (if (l.keep) |kp| kp.ple_tail else 0) else 0;
+        const keep_nrow: u64 = if (fuse_ple) (if (l.keep) |kp| kp.ple_nrow else 0) else 0;
+        x.* = .{ .tail = l.seq.tail.ptr, .keep_tail = keep_tail, .keep_nrow = keep_nrow, .row0 = @intCast(ple_row0), .rows = @intCast(l.rows) };
+        ple_row0 += l.rows;
+    }
+    @memcpy(buf[ple_off..][0..@sizeOf(PleLanes)], std.mem.asBytes(&pt));
     try self.upload(s.gdn_lanes_tab, buf[0 .. max_li * @sizeOf(GdnLanesP)]);
+    try self.upload(s.gdn_lanes_tab + ple_off, buf[ple_off..][0..@sizeOf(PleLanes)]);
     self.lanes_gdn_wide = true;
 }
 

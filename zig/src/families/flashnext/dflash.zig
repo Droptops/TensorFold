@@ -147,8 +147,8 @@ pub fn sort(tap_bytes: usize, rounds: u64, taps_step: u64, reqs: []const Req, ru
     }
     return .{ .runs = runs[0..nr], .active = active[0..na] };
 }
-/// TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS / _CONTEXT's defaults: at 12 streams and 2,048 tokens of mean context, the block
-pub const plain_streams: usize = 12;
+/// TF_FLASHNEXT_DFLASH2_PLAIN_STREAMS / _CONTEXT's defaults: at 5 streams and 2,048 tokens of mean context, the block
+pub const plain_streams: usize = 5;
 pub const plain_context: usize = 2048;
 /// Where a draft call's streams draft none: at least `streams` of them whose mean context is at least `context`
 pub const Plain = struct {

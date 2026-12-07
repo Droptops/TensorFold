@@ -27,8 +27,8 @@ pub fn round(e: anytype, comptime Tri: type, tri: Tri, seqs: []const *Seq, ids: 
     const rows = try e.gpa.alloc(batch.Lane, seqs.len);
     defer e.gpa.free(rows);
     const s = try e.reserve(seqs.len);
-    // each row's attention runs alone on the block scores
-    const scores = try e.reserveScores(cap, 1);
+    // each row's attention runs on the block scores (one-launch lanes write all seqs.len rows)
+    const scores = try e.reserveScores(cap, seqs.len);
     for (rows, seqs) |*l, q| l.* = .{ .seq = q.view(scores), .pos = q.fed };
     // an untaught stream's row reads no pocket: a round of them alone leaves it out, a mixed one scales it by 0
     const untaught = try e.gpa.alloc(bool, seqs.len);

@@ -197,7 +197,7 @@ pub fn mix10Chunk(exp_units: usize, wave: usize) u32 {
 /// Row ceiling where single-launch mixed verify (guvm10/dnvm10) beats split + per-code verify.
 pub fn vm10MaxRows(ng: u8, ranks: u32) u32 {
     const r = @max(ranks, 1);
-    return (if (ng >= 3) @as(u32, 64) else 32) * r;
+    return (if (ng >= 2) @as(u32, 64) else 32) * r;
 }
 
 /// Lean single-unit mixed MoE dispatch + piped 1-row gate_up and down.

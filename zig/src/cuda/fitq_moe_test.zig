@@ -61,8 +61,8 @@ test "FITQ moe: mixed code grouping, plan-inside, and compact 1D chunking rules"
     try std.testing.expectEqual(@as(u32, 447), rules.mix10Chunks(880, 7, 2));
     try std.testing.expectEqual(@as(u32, 64), rules.vm10MaxRows(7, 1));
     try std.testing.expectEqual(@as(u32, 128), rules.vm10MaxRows(7, 2));
-    try std.testing.expectEqual(@as(u32, 32), rules.vm10MaxRows(2, 1));
-    try std.testing.expectEqual(@as(u32, 64), rules.vm10MaxRows(2, 2));
+    try std.testing.expectEqual(@as(u32, 64), rules.vm10MaxRows(2, 1));
+    try std.testing.expectEqual(@as(u32, 128), rules.vm10MaxRows(2, 2));
     try std.testing.expectEqual(@as(usize, 2 * moe.mix_max * 100 * 12 + 2 * moe.mix_max * 8), rules.mixBytes(100));
     try std.testing.expect(rules.moePipeOn());
     try std.testing.expect(rules.moeSelfplanOn());

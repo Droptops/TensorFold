@@ -20,7 +20,7 @@ const draws = @import("cuda_lanes_draws.zig");
 const fast = @import("cuda_window_fast.zig");
 const be = lanes.backend;
 const ring = 1024;
-const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
+const round_streams = 64; // Streams a round takes at most (a round with more live streams takes them in turns).
 /// The Triton entry points the pass launches and the head's two more: a captured set replaces our glue with all.
 pub const captured_entries = [_][]const u8{ "_embed", "_hc_writeback", "_qmm_hcdown", "_hc_reduce_act", "_qmm_upmix", "_ple_gate", "_ple_conv", "_attn_prep", "_attn_gate", "_pool", "_scores", "_chunks", "_merge", "_router", "_topk_rows" };
 pub const captured_head_entries = [_][]const u8{ "_rmsnorm", "_add_streams" };
@@ -81,7 +81,7 @@ pub fn NamespaceFor(comptime Tri: type, comptime qwen: bool) type {
         /// The room the CUDA memory budget grants beyond what the process holds now (native/cuda.zig's probe).
         pub const Room = struct { ctx: *anyopaque, read: *const fn (*anyopaque) ?u64 };
         /// kv8: --kv-cache fp8, the attention caches as kv8 rows (int8 codes, an fp16 scale a 32; flashnext_attn.cu).
-        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, kv8: bool = false, drafter: ?[]const u8 = null, room: ?Room = null, auto_streams: u32 = 0 };
+        pub const Options = struct { vision: ?@import("cuda_images.zig").Limits = null, context: usize, drafts: bool, segments: usize = 1, slide: bool = false, tp: usize = 1, rank: usize = 0, master: ?[]const u8 = null, master_port: u16 = 29551, one_stream: bool = false, requested_lanes: u32 = 1, kv8: bool = false, drafter: ?[]const u8 = null, room: ?Room = null, auto_streams: u32 = 0 };
         pub const takes_drafter = true; // --drafter: a DFlash2 draft model (dflash.zig) in place of the head's chains
         /// --kv-cache unasked: 8-bit caches where they run, bf16 elsewhere (native/cuda.zig asks before the load).
         pub const kv8Unasked = kvl.kv8Unasked;

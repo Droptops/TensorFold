@@ -92,12 +92,12 @@ pub fn putLane(tab: []u8, i: usize, row0: usize, pos: usize, rows: usize) void {
     for (0..rows) |r| ints[4 * lanes_n + row0 + r] = @intCast(i);
 }
 
-/// Bucket active lanes into 1 (single-stream) vs 16 (batched) so 1u skips empty CTAs without splitting 8u/16u slots.
+/// Bucket active lanes into 1 (single-stream) vs 16/32/64 (batched) so 1u skips empty CTAs without splitting 8u/16u slots.
 pub fn bucketLanes(n: usize) u32 {
-    return if (n <= 1) 1 else 16;
+    return if (n <= 1) 1 else if (n <= 16) 16 else if (n <= 32) 32 else 64;
 }
 
-/// Whether a round's `n` rows take attn: 2 to 32 lanes of decode rows, text on contiguous caches, our glue.
+/// Whether a round's `n` rows take attn: 2 to 64 lanes of decode rows, text on contiguous caches, our glue.
 pub fn useAttn(pass: anytype, n: usize) bool {
     if (comptime !@hasDecl(@TypeOf(pass.tri), "lanesGlue")) return false;
     if (pass.prompt_lanes) return false; // prompt rows take the lone pass's launches, a lane at a time

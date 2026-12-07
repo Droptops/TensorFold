@@ -32,7 +32,7 @@ pub fn loadBytes(s: Serving, chunk: usize) u64 {
 }
 
 /// A shared round's streams (cuda_lanes_load round_streams).
-const round_streams = 32;
+const round_streams = 64;
 
 pub const Drafting = enum { off, mtp, dflash2 };
 

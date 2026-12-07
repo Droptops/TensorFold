@@ -545,7 +545,7 @@ extern "C" __global__ void __launch_bounds__(1024) fn_qsa_select_lanes(const flo
                                                                        const int* __restrict__ LI, int* __restrict__ ids,
                                                                        int* __restrict__ nkr, int* __restrict__ spr, int nb,
                                                                        int idw, int top, int ratio) {
-    constexpr int MAX = 32;
+    constexpr int MAX = 64;
     const int l = LI[4 * MAX + blockIdx.x];
     if (l < 0) return;
     fn_qsa_select_body(sc, LI + l, ids, nkr, spr, nb, idw, top, ratio);
