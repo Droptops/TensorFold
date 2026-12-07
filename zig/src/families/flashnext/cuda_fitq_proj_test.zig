@@ -152,6 +152,8 @@ test "FITQ projections: 99 KiB consumer GPU takes chunked verify_rows decode wit
     // Planted red control: 99 KiB cannot fit 144 KiB prompt_shared; sm_80 (163 KiB) fits it.
     try t.expect(!host.promptFits(smem_99k));
     try t.expect(host.promptFits(smem_163k));
+    try t.expect(host.promptCompactFits(smem_99k));
+    try t.expect(fp.promptCompactOn());
     // Every prefill row count above decode_rows splits cleanly into 1..verify_rows (128) chunks.
     try t.expectEqual(@as(u32, 128), cuda.fitq.verify_rows);
     for ([_]u32{ 65, 128, 129, 512, 1536, 4096 }) |rows| {

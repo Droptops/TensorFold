@@ -14,6 +14,13 @@ pub fn tailSideOn() bool {
     return true;
 }
 
+/// On by default: 99 KiB Blackwell GPUs use 48 KiB promptCompact / plain8_direct_w3 instead of 128-row decodeChunked.
+/// Set TF_FITQ_PROMPT_COMPACT=0 to force legacy decodeChunked for single-binary ABBA comparisons.
+pub fn promptCompactOn() bool {
+    const raw = std.c.getenv("TF_FITQ_PROMPT_COMPACT") orelse return true;
+    return !std.mem.eql(u8, std.mem.span(raw), "0");
+}
+
 const fq = cuda.fitq;
 const Q4 = wt.Q4;
 const HcW = wt.HcW;
@@ -360,6 +367,9 @@ pub const Kit = struct {
                     2 * ((@as(u64, l.blocks) * ((r + 127) / 128) + kit.k.sms - 1) / kit.k.sms);
                 if (onceFits(l.blocks, r, kit.k.sms) or tie_once) if (kit.once) |t| return kit.k.promptOnce(s, l.code, l.segs, l.nseg, l.blocks, r, t.ptr, l.k_most);
                 return kit.k.prompt(s, l.code, l.segs, l.nseg, l.blocks, r);
+            }
+            if (kit.k.promptCompactFits() and promptCompactOn()) {
+                return kit.k.promptCompact(s, l.code, l.segs, l.nseg, l.blocks, r);
             }
             // Fallback for GPUs without 144 KiB opt-in shared memory: chunked decode in <= fq.verify_rows steps.
             return kit.decodeChunked(s, &l, r);
