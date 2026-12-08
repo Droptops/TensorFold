@@ -29,6 +29,18 @@ pub const THETA: f32 = 10000;
 pub const EPS: f32 = 1e-6;
 pub const SCALE: f32 = 0.08838834764831845; // 128^-0.5
 pub const VOCAB: usize = wt.vocab;
+pub const BAND0_N: u32 = 98304;
+pub const BAND1_OFF: u32 = 247936;
+pub const BAND1_N: u32 = 384;
+pub const BAND_COLS: usize = BAND0_N + BAND1_N;
+pub const BAND_SHIFT: usize = BAND1_OFF - BAND0_N;
+
+/// Saturating mid-vocab [BAND0_N, BAND1_OFF) hysteresis (+2 capped at 8 on hit, -1 on in-band) for banded fallback.
+pub fn noteMidVocab(hits: *u8, token: u32) void {
+    if (token >= BAND0_N and token < BAND1_OFF) {
+        hits.* = @min(hits.* + 2, 8);
+    } else if (hits.* > 0) hits.* -= 1;
+}
 pub const CH: usize = 16; // key chunks of the chunked attention (df_attn_part)
 pub const CW: usize = 2 * TOPK; // a row's candidates: 16 ids, then 16 values' bits
 pub const MAX_S: usize = 16; // streams one block pass drafts for
@@ -105,6 +117,7 @@ pub const Slot = struct {
     v_row0: usize = 0,
     v_rows: usize = 0,
     v_pos0: i64 = 0,
+    mid_vocab_hits: u8 = 0,
     pub fn init(d: *const cuda.Driver) !Slot {
         return .{ .ring = try cuda.DeviceBuffer.alloc(d, ring_bytes) };
     }
@@ -225,6 +238,7 @@ pub const Drafter = struct {
     plain_asks: u64 = 0, // and those the plain rule made plain
     mma: bool = false, // TF_FLASHNEXT_DFLASH2_ATTN_MMA (default on): the block's attention past 512 keys on tensor core
     head64: bool = true, // TF_FLASHNEXT_DFLASH2_HEAD64 (default on): compact pred rows (skip slot 0) + 2x<=64 _8p FITQ
+    banded: bool = true, // TF_FLASHNEXT_DFLASH2_BANDED (default on): per-stream 2-band plain8 drafter LM head
     // --tp 2: this rank's half of the target's vocabulary heads its drafts; each row's 16 best a half, exchanged
     world: usize = 1,
     rank: usize = 0,
@@ -359,6 +373,7 @@ pub const Drafter = struct {
     pub fn restart(_: *Drafter, slot: *Slot, from: usize) void {
         slot.from = @intCast(from);
         slot.v_rows = 0;
+        slot.mid_vocab_hits = 0;
     }
 
     /// A prompt chunk on `slot` (rows start.. of a `len`-id prompt, taps in taps_prefill): those in the last window.
@@ -422,6 +437,7 @@ pub const Drafter = struct {
         p_rows: usize = BLOCK - 1,
         cbytes: usize = 0,
         gbytes: usize = 0,
+        banded_mask: u64 = 0,
     };
 
     /// Kept rows into each context, then one block pass for the proposing streams (up to MAX_S): up to 7 drafts.
@@ -444,12 +460,14 @@ pub const Drafter = struct {
         const S = active.len;
         var p_rows: usize = 1;
         for (active, 0..) |q, i| {
+            noteMidVocab(&q.slot.mid_vocab_hits, q.anchor);
             dr.stage(i, q.slot.ring.ptr, q.pos, q.slot.from, q.anchor);
             const d_req: usize = if (q.depth == 0 or q.depth > BLOCK - 1) BLOCK - 1 else q.depth;
             if (d_req > p_rows) p_rows = d_req;
         }
         const M = S * (if (dr.head64) p_rows else BLOCK);
-        try dr.blockPass(Tri, e, tri, S, p_rows);
+        const banded_mask = block.bandedMask(dr, e, M, active);
+        try dr.blockPass(Tri, e, tri, S, p_rows, banded_mask);
         const single_cand = dr.world == 1;
         const cbytes = (if (single_cand) M * CW else dr.world * M * CW) * 4;
         const gbytes = M * RANK * 4;
@@ -465,7 +483,7 @@ pub const Drafter = struct {
         try block.downloadAsync(stream, dl[cbytes..][0..gbytes], dr.g);
         if (dr.dl_done == null) dr.dl_done = try cuda.Event.init(dr.d, false);
         try dr.dl_done.?.record(stream);
-        return .{ .active = active, .M = M, .p_rows = p_rows, .cbytes = cbytes, .gbytes = gbytes };
+        return .{ .active = active, .M = M, .p_rows = p_rows, .cbytes = cbytes, .gbytes = gbytes, .banded_mask = banded_mask };
     }
 
     /// Wait only for `dl_done` (allowing later GPU work like keepMany to overlap), then merge & run path selection.
@@ -482,7 +500,7 @@ pub const Drafter = struct {
             break :blk dr.cand[0 .. p.M * CW];
         };
         const dl_f32: [*]const f32 = @ptrCast(@alignCast(dl.ptr + p.cbytes));
-        select.selectBatch(dr, cand_view, dl_f32[0 .. p.M * RANK], p.active, p.p_rows);
+        select.selectBatch(dr, cand_view, dl_f32[0 .. p.M * RANK], p.active, p.p_rows, p.banded_mask);
         if (dr.log > dr.calls) for (p.active) |q| std.log.info("dflash2 round {d}: pos {d} kept {d} anchor {d} drafts {any}", .{ dr.calls, q.pos, q.n, q.anchor, q.out.* });
         if (dr.calls % 1024 == 1023) std.log.info("dflash2: {d} block passes, {d} contexts restarted", .{ dr.calls + 1, dr.lost });
         dr.calls += 1;
@@ -500,7 +518,7 @@ pub const Drafter = struct {
     }
 
     /// The staged rows' tables onto the device (via pinned staging), then the block pass for `S` streams.
-    fn blockPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize) !void {
+    fn blockPass(dr: *Drafter, comptime Tri: type, e: anytype, tri: Tri, S: usize, p_rows: usize, banded_mask: u64) !void {
         const stream = e.stream.*;
         const sp = splitStreams(dr.world, dr.rank, S, !dr.tip and e.model().head.fitq != null);
         const my_s = sp.count;
@@ -526,7 +544,7 @@ pub const Drafter = struct {
         try block.upload(stream, dr.rings, ul[o2..][0..b_s]);
         try block.upload(stream, dr.starts, ul[o3..][0..b_s]);
         try block.upload(stream, dr.froms, ul[o4..][0..b_s]);
-        try block.pass(dr, Tri, e, tri, S, p_rows, sp);
+        try block.pass(dr, Tri, e, tri, S, p_rows, sp, banded_mask);
     }
 
     /// --tp 2, rank 1: rank 0's drafter call from its lanes (dflash_frame), `slots[w]` lane w's ring.
@@ -545,7 +563,7 @@ pub const Drafter = struct {
             S += 1;
         };
         if (S == 0) return;
-        try dr.blockPass(Tri, e, tri, S, p_rows);
+        try dr.blockPass(Tri, e, tri, S, p_rows, 0);
         dr.calls += 1;
     }
 };
@@ -571,7 +589,6 @@ pub fn promptRun(tap_bytes: usize, ring: u64, taps: u64, start: usize, rows: usi
     const lo = keep_from -| start;
     return .{ .ring = ring, .taps = taps + lo * tap_bytes, .n = rows - lo, .pos0 = @intCast(start + lo) };
 }
-
 
 test {
     _ = @import("dflash_test.zig");
